@@ -8,7 +8,7 @@ description: Write a self-contained handoff brief for one unit of work — goal,
 The brief is the only context the implementer gets. Write it for someone who has not seen the conversation.
 
 ## Rules
-- One brief = one reviewable change, ideally one or two days of work.
+- One brief = one task: one reviewable change (guidance: about 400 changed lines at most) in exactly one user story or epic (work items in `orchestration`).
 - Acceptance criteria are observable and testable. "Works correctly" is not a criterion.
 - State what is out of scope as explicitly as what is in scope.
 - Point to files, documents, and example code to read; do not paste whole files.
@@ -17,7 +17,7 @@ The brief is the only context the implementer gets. Write it for someone who has
 
 ## Procedure
 1. **Goal** — one sentence, an outcome, not an activity.
-2. **Context** — why it matters; link to the plan or decision record; the current behaviour with file references.
+2. **Context** — the parent story or epic, and whether this task ends it (then this brief runs the end-of-unit tests); why it matters; link to the plan or decision record; the current behaviour with file references.
 3. **Scope** — in and out.
 4. **Where** — files and modules likely touched; an existing example of the pattern to follow.
 5. **Acceptance criteria** — Given / When / Then, or a checklist of observable results.
@@ -25,7 +25,7 @@ The brief is the only context the implementer gets. Write it for someone who has
 7. **Constraints** — conventions, performance, security, compatibility; no new dependency without approval.
 8. **Dependencies** — briefs or inputs that must land first.
 9. **Rollback** — how to undo the change.
-10. **Definition of done** — related tests pass, review approved, documentation updated, no new warnings.
+10. **Definition of done** — static checks and the build pass, review by another role approved, documentation updated, no new warnings; the related tests pass in the end-of-unit run.
 11. **Questions** — where to ask, and the default assumption if no answer arrives.
 
 ## Template
@@ -53,7 +53,7 @@ The brief is the only context the implementer gets. Write it for someone who has
 
 **Rollback:** <how to undo>
 
-**Done when:** related tests pass · review approved · docs updated · no new warnings
+**Done when:** static checks and build pass · review approved · docs updated · no new warnings · related tests pass in the end-of-unit run
 
 **If blocked:** stop and report to <orchestrator or owner>; default assumption if no answer: <…>
 ```

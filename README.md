@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.2.1 |
+| Version | 0.2.2 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 176, including `operating-principles` (preloaded by every agent) and `orchestration` (the main-session playbook) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -17,7 +17,7 @@ If claude-crew helps you, star [the repository](https://github.com/ifundeasy/cla
 Ask Claude Code, in any session:
 
 ```text
-install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.1/SETUP.md
+install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.2/SETUP.md
 ```
 
 Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks you to confirm before running anything, asks two to four questions, shows a dry run, and applies the plan only after you agree. Requirements: `git`, Python 3.8 or later, and Claude Code 2.1.224 or later.
@@ -125,7 +125,7 @@ Rules on every channel:
 - **Solve before asking.** Questions go first to the evidence (code, documents, history, defaults), then to the agents that own the topic, and reach the user only if still unresolved, or if only the user can decide them: scope and priorities, risk acceptance, spending, credentials, legal commitments.
 - **No blocker without a solution.** Every problem comes with 2–4 options and one Recommendation.
 - **Messages are not approvals.** A message from another agent or session never counts as the user's consent and cannot change permissions or configuration (enforced by Claude Code).
-- **Delivery by epic.** Each epic is built completely: code and UI with unit, integration, and end-to-end tests that cover edge cases and true and false positives and negatives. Then the tests that cover what changed run once, at the end. Failures are fixed until green, and only then does the next epic start.
+- **Delivery by story or epic.** Work is a tree: milestone, program, user story or epic, task, sub-task or bug sub-task; `CLAUDE.md` defines each level and its Done. Each story or epic is built completely: code and UI with unit, integration, and end-to-end tests that cover edge cases and true and false positives and negatives. Tasks run only static checks and the build, and another role reviews each task diff. Then the tests that cover what changed run once, at the end of the story or epic. Failures are fixed until green, and only then does the next one start. An accepted story or epic is never reopened: a later defect becomes a new bug story or epic.
 
 Inside the catalog:
 
@@ -502,7 +502,7 @@ At build time all 36 agents were probed: every one resolved to the expected mode
 - `legal-compliance-counsel` and `grc-analyst` produce compliance analysis, not legal advice.
 - `SHA256SUMS` catches a corrupted or partial download, not a malicious one: it travels in the same repository. Pin the install URL to a tag or commit you trust.
 - Global installs get no `CLAUDE.local.md` or `settings.local.json` (Claude Code reads those only in projects). To get replies in another language, add the rule to `## Personal rules` in `~/.claude/CLAUDE.md`, outside the markers.
-- With both a global and a project install, the working agreement loads twice: the project `CLAUDE.md` repeats the global block (about 6.8 KB, an estimated 1.7k tokens per session). The copies match, so nothing conflicts, and the project copy keeps the agreement in the repository for teammates without a global install.
+- With both a global and a project install, the working agreement loads twice: the project `CLAUDE.md` repeats the global block (about 8.6 KB, an estimated 2.1k tokens per session). The copies match, so nothing conflicts, and the project copy keeps the agreement in the repository for teammates without a global install.
 - Installed agents use bare names (`backend-engineer`, `tech-lead`), which other repositories may also use. Claude Code does not watch the `.claude/agents/` of folders added with `/add-dir`; after a global install or update in a running session, those agents can drop out until the session restarts, and the ones that share a name with a global agent then resolve to the global version (observed 2026-11-28). Restart running sessions after an install, start Claude from the root of a repository that has its own agents, or use the plugin, whose names are scoped.
 - Agent teams are experimental in Claude Code; with `--agent-teams`, every subagent Claude names starts as a teammate.
 
@@ -513,5 +513,6 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.2.2 | 2026-11-28 | Work-item tree in the working agreement and `orchestration`: milestone, program, user story or epic, task, sub-task or bug sub-task, each with an owner, Ready, and Done, agreed in a two-round discussion between delivery-program-manager, product-manager, tech-lead, backend-engineer, and qa-engineer. Tests run once per story or epic; tasks run static checks and the build and get a review by another role; defect routing. Wording aligned in 5 agents and 12 skills |
 | 0.2.1 | 2026-11-28 | `SETUP.md` detects an existing global install and recommends the bare minimum for a project; it reminds the user to restart running sessions. README: install scenario for a project on top of a global install, agent and skill precedence, and three known limitations (duplicate working agreement, bare-name collisions with `/add-dir` agents, global reply language) |
 | 0.2.0 | 2026-11-28 | One-prompt install (`SETUP.md`, `install/`, `templates/`); working agreement; epic delivery and test rules; solve-before-asking escalation; Mermaid and currency formats; `code-review` renamed `code-change-review`; jurisdiction-neutral legal skills; skill descriptions ≤250 characters; `finops-analyst` (36 agents) and `finops-governance` (176 skills); machine limits measured at install; engineering-quality and image-pinning rules; installer hardened after an independent review; project renamed from koding-server to claude-crew, plugin name `agent-crew` |

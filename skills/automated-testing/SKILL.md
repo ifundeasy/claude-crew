@@ -8,7 +8,7 @@ description: Design and write automated unit, integration, and contract tests in
 ## Rules
 - Test behaviour through the public interface, not implementation details. A refactoring that keeps behaviour must not break a test.
 - Every test is deterministic, isolated, and order-independent: it passes alone, in any order, in parallel, and repeated.
-- Write tests together with the code; run them once at the end of the task or epic, only those that cover what changed (`operating-principles` §5).
+- Write tests together with the code; run them once at the end of the story or epic, only those that cover what changed (`operating-principles` §5).
 - A test never seen failing has not been shown to test anything. A regression test must fail on the unfixed code. When new tests pass on their first run, break the asserted behaviour of the risky ones once (money, permissions, validation, state) to confirm they fail, then restore it.
 - Prefer fakes to mocks. Replace only boundaries you own; wrap third-party APIs in an adapter and cover the adapter with an integration test.
 - Coverage shows what is untested; it is not a goal. Never add assertion-free tests to raise it.
@@ -99,7 +99,7 @@ Sources, accessed 2026-11-28: jestjs.io/docs/cli, vitest.dev/config/maxworkers, 
 1. List the behaviours to prove from the brief, the risk table above, and the code's branches.
 2. Pick the lowest level and the doubles for each behaviour.
 3. Write the tests together with the code, for every behaviour, without running them during the build.
-4. At the end of the task or epic, run the tests that cover what changed once, with `nice` and an explicit worker count: new tests in random order and repeated where the runner supports it. Fix every failure and rerun the affected tests until all pass. For new risky tests that passed on their first run, break the asserted behaviour once to confirm they fail, then restore it.
+4. At the end of the story or epic, run the tests that cover what changed once, with `nice` and an explicit worker count: new tests in random order and repeated where the runner supports it. Fix every failure and rerun the affected tests until all pass. For new risky tests that passed on their first run, break the asserted behaviour once to confirm they fail, then restore it.
 5. Read coverage of the changed lines from that run and add tests where an uncovered branch carries risk; rerun only those.
 6. Report slow tests and any flakiness found, with its cause.
 
@@ -111,7 +111,7 @@ Then: the command that runs these tests, and coverage of the changed lines if th
 
 ## Quality checklist
 - [ ] Every acceptance criterion and failure path has a test.
-- [ ] Every new regression test failed on the unfixed code, and every new risky test was seen failing once (behaviour broken and restored) in the end-of-task run.
+- [ ] Every new regression test failed on the unfixed code, and every new risky test was seen failing once (behaviour broken and restored) in the end-of-unit run.
 - [ ] No sleeps, real clock, unseeded randomness, shared mutable state, or third-party network calls.
 - [ ] Doubles replace only boundaries; owned fakes pass the same contract tests as the real implementation.
 - [ ] Test data is synthetic, with no secrets or personal data.

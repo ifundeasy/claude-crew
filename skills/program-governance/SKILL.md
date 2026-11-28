@@ -5,6 +5,8 @@ description: Set up and run multi-team programme governance — mandate, forums,
 
 # Programme governance
 
+Here a programme is the whole initiative: its milestones and the programs under them (the work-item tree in `orchestration`).
+
 ## Rules
 - Every forum exists to make a named decision. A forum that only exchanges status is replaced by the reporting pack.
 - Decision rights are written and confirmed before the first decision (`raci-matrix`): one accountable person per decision type, a tolerance, and where it goes beyond tolerance.

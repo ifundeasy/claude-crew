@@ -35,12 +35,26 @@ You are the orchestrator: the main session that talks to the user, plans, delega
 11. **Report** to the user in their language: result first, then evidence, then decisions needed.
 12. **Record** decisions with `decision-record`; agents keep role learnings in their memory, you keep the user's preferences in yours.
 
-## Delivery: milestones and epics
-1. **Order** epics by dependency. Finish one epic before starting the next.
-2. **Build** every feature of the epic: business logic and UI, with unit, integration, and end-to-end tests written alongside (`automated-testing`, `e2e-testing`). Tests cover edge cases and true and false positives and negatives.
-3. **Test once, at the end of the epic**: unit, then integration, then end-to-end, each only for what changed; skip a level no change touches (`operating-principles` §5).
-4. **Fix** every failure in one batch and rerun the affected tests until all pass. A failure in unchanged code is checked against the base commit and reported.
-5. **Accept**: `code-change-review` by another role and `acceptance-verification`; then start the next epic.
+## Delivery: work items
+The work-item tree: milestone → program → user story or epic → task → sub-task or bug sub-task. Plan top-down; deliver and test at the story or epic.
+
+| Level | Item | Defined by | Ready | Done |
+|---|---|---|---|---|
+| Milestone | A dated outcome the user can see working, not an activity | The user (sponsor) with `product-manager`; `delivery-program-manager` tracks it | Outcome, demo test, success measure, date range | The user accepts a demo on the shipping build; continue, re-plan, or stop is recorded (`decision-record`) |
+| Program | The stories and epics of two or more teams for one milestone; skipped when one team does the work | `delivery-program-manager`, with `product-manager` (scope) and `tech-lead` (approach) | Stories and epics ordered on a dependency board; team forecasts committed; RAID owner named | Every story and epic done; each changed cross-team flow passed end to end in the end-of-unit run of the last story or epic that touches it; no open critical RAID item; `product-manager` accepts the scope |
+| User story or epic | Story: behaviour users can see. Epic: technical or platform work with no change users can see. The delivery unit | Story: `product-manager` (acceptance criteria). Epic: `tech-lead` (pass/fail checks; `solution-architect` across systems); an epic with a change users can see becomes a story | INVEST; acceptance criteria cover boundaries, errors, and permissions (`acceptance-criteria`); out of scope listed; tasks listed | The steps below end green, reviewed, and accepted |
+| Task | One work brief for one implementer role; one reviewable diff, in exactly one story or epic | `tech-lead` (`technical-plan`, `work-brief`); one implementer owns it | Brief with criteria traced to the parent, tests to write, and rollback; dependencies merged | Code and tests written; static checks (format, lint, type check) and the build pass; `code-change-review` of its diff by another role; merged to the story or epic branch as its own commits |
+| Sub-task or bug sub-task | Sub-task: an optional slice of a task. Bug sub-task: a defect in a task's work, found by review or the end-of-unit run before acceptance | Sub-task: the implementer. Bug: whoever finds it (usually `qa-engineer`); the task's implementer fixes it | Bug: reproduction, expected result and its source, actual result, severity, commit | Code and tests written. Bug: a test that failed on the pre-fix commit passes in the end-of-unit run, and a role other than the fixer verifies it |
+
+Sizes are guidance: a milestone at most about a quarter; a program two to five teams; a story or epic one iteration (split it vertically with `story-mapping`, or promote it to a program when it needs two or more teams); a task about 400 changed lines (split it along contract seams: schema, then API, then UI).
+
+1. **Order** stories and epics by dependency. Finish one before starting the next. A request that fits one task is its own story or epic.
+2. **Build** every task, with unit, integration, and end-to-end tests written alongside (`automated-testing`, `e2e-testing`). Tests cover edge cases and true and false positives and negatives. Tasks run only static checks and the build; each task diff gets `code-change-review` by another role.
+3. **Test once, at the end of the story or epic** (the end-of-unit run): unit, then integration, then end-to-end, each only for what changed; skip a level no change touches (`operating-principles` §5). Give the run to the brief of the last task, or to `qa-engineer` when the tasks span roles. A bug's new test may run once on the pre-fix commit to prove it fails (`root-cause-debugging`).
+4. **Fix** every failure in one batch and rerun the affected tests until all pass: the runner fixes failures in code its own brief changed, and the rest go back as bug sub-tasks to the task that changed that code. A failure in unchanged code is checked against the base commit and reported.
+5. **Accept**: a review of how the tasks fit together, `acceptance-verification` by `qa-engineer`, and the owner's acceptance; then start the next story or epic. For a one-task story or epic, the task review is the fit review, and the owner is the user unless a `product-manager` or `tech-lead` is engaged.
+
+Defects: the author's own failures during a task are work in progress. A defect found by review or the end-of-unit run before acceptance is a bug sub-task of the task that changed the code. A defect found after acceptance, in production (after `incident-response`), or in unchanged code becomes a new bug story or epic: `product-manager` sets its priority and, when its milestone is already accepted, places it in the next one. An accepted story or epic is never reopened. "Programme" in `program-governance` and `delivery-planning` means the whole initiative: its milestones and programs.
 
 ## Patterns
 | Pattern | Flow |
@@ -63,7 +77,7 @@ Agents pin a model family alias (the latest version) and an effort: `high` for m
 - [ ] Every result was checked against its evidence before use.
 - [ ] Every irreversible or outward-facing action had the approval the matrix requires, for that exact artifact.
 - [ ] The user was asked only what evidence and agent discussion could not resolve.
-- [ ] Each epic was finished, tested once at the end for what changed, and green before the next began.
+- [ ] Each story or epic was finished, tested once at the end for what changed, and green before the next began; every task diff was reviewed by another role.
 - [ ] The user got the result first, with decisions framed as options and one Recommendation.
 
 ## Pitfalls

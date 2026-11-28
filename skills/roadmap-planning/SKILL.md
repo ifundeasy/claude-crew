@@ -18,7 +18,7 @@ description: Build and maintain an outcome-based product or programme roadmap â€
 3. **Initiatives per theme:** problem, target outcome and metric (`product-metrics`), evidence, rough size from engineering (T-shirt), dependencies.
 4. **Prioritise** initiatives (`backlog-prioritization`).
 5. **Place** them in horizons or quarters with confidence; check against the capacity envelope and cross-team dependencies (`cross-team-dependencies`).
-6. **Link** "now" items to delivery milestones owned by the engineering manager.
+6. **Link** "now" items to delivery milestones: the sponsor owns the date, the engineering manager the team forecast.
 7. **Views:**
 
    | View | Shows | Hides |

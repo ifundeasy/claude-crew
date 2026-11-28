@@ -51,8 +51,8 @@ Entry criteria cover resources (people, tools, environments, data), testware (te
 
 | Level | Entry | Exit |
 |---|---|---|
-| Story or pull request | Acceptance criteria testable (definition of ready); build green | Every criterion has a passing test or recorded check; related suites green with no new flaky tests; no open blocker or major defect |
-| Release | Release candidate deployed to the test environment; feature complete | Regression set green; open defects triaged with decisions; non-functional checks done; residual risks accepted by a named owner |
+| Story or epic (end-of-unit run) | Acceptance criteria testable (definition of ready); build green | Every criterion has a passing test or recorded check; related suites green with no new flaky tests; no open blocker or major defect |
+| Release or milestone | Release candidate deployed to the test environment; feature complete | Regression set green; open defects triaged with decisions; non-functional checks done; residual risks accepted by a named owner |
 
 ## Automated or exploratory
 | Automate when | Explore when |

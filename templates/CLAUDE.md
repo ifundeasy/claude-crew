@@ -27,13 +27,24 @@ Resolve every question in this order, and ask the user only at step 3:
 
 Approvals are not questions: irreversible or outward-facing actions (delete, push, deploy, publish, send, pay) still need the user's explicit go.
 
-## Delivery: milestones and epics
-1. Order epics by dependency. Finish one epic before starting the next.
-2. Build every feature of the epic: business logic and UI, with unit, integration, and end-to-end tests written alongside.
+## Delivery: work items
+Work is a tree: milestone → program → user story or epic → task → sub-task or bug sub-task. `orchestration` adds owners and Ready criteria.
+
+| Level | Item | Done when |
+|---|---|---|
+| 1 | **Milestone**: a dated outcome the user can see working, not an activity (at most about a quarter); set by the user | The user accepts a demo |
+| 2 | **Program**: the stories and epics of two or more teams for one milestone; skipped when one team does the work | Every story and epic is done and each changed cross-team flow passed end to end |
+| 3 | **User story** (behaviour users can see; acceptance criteria from the product-manager) or **epic** (technical or platform work with no change users can see; pass/fail checks from the tech-lead): the delivery unit, at most one iteration | The steps below end green, reviewed, and accepted |
+| 4 | **Task**: one work brief for one implementer role; one reviewable diff (about 400 changed lines at most) | Code and tests written; static checks and the build pass; another role reviewed the diff |
+| 5 | **Sub-task**: an optional slice of a task. **Bug sub-task**: a defect in a task's work, found by review or the end-of-unit run before acceptance | Code and tests written; for a bug, a test that failed before the fix passes |
+
+1. Order stories and epics by dependency. Finish one before starting the next. A request that fits one task is its own story or epic.
+2. Build every task of the story or epic: business logic and UI, with unit, integration, and end-to-end tests written alongside. Tasks and sub-tasks run only static checks (format, lint, type check) and the build, apart from the bug check in step 4.
 3. Tests cover edge cases (empty, null, boundaries, limit ± 1, Unicode, time zones), positive and negative outcomes, and true and false positives and negatives for any logic that validates, matches, filters, or authorises.
-4. Run the tests once, at the end of the epic: unit, then integration, then end-to-end. Run only the tests that cover what changed; skip a test level that no change touches.
+4. Run the tests once, at the end of the story or epic (the end-of-unit run): unit, then integration, then end-to-end. Run only the tests that cover what changed; skip a test level that no change touches. A bug's new test may run once before the fix to prove it fails.
 5. Fix every failure and rerun the affected tests until all pass. A failure in unchanged code is checked against the base commit and reported, not silently fixed.
-6. Review and verify, then start the next epic.
+6. Review how the tasks fit together, verify every acceptance criterion, and get the owner's acceptance; then start the next story or epic.
+7. A defect found after acceptance, in production, or in unchanged code becomes a new bug story or epic. An accepted story or epic is never reopened.
 
 ## Machine limits
 Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM. The limits below are guidance derived from those numbers; they keep half the CPU and 4 GB of RAM free so the user never feels lag.

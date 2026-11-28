@@ -1,6 +1,6 @@
 ---
 name: story-mapping
-description: Build a user story map — a backbone of activities and steps, stories by necessity, and release slices from a walking skeleton — and split large stories. Use when planning an MVP or feature set, splitting an epic, or aligning a team on scope.
+description: Build a user story map — a backbone of activities and steps, stories by necessity, and release slices from a walking skeleton — and split large stories. Use when planning an MVP or feature set, splitting a large story, or aligning a team on scope.
 ---
 
 # Story mapping

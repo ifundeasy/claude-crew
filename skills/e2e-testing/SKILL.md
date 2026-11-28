@@ -14,7 +14,7 @@ description: Write and run Playwright or other browser end-to-end tests for crit
 - Test only what you control. Stub third-party services at the network boundary; never send real emails, payments, or messages.
 - Synthetic accounts and data only. Never run against production except an approved read-only smoke test.
 - Each journey asserts its success path and its failure paths, including edge inputs, a rejected action that must stay rejected, and an unusual but valid action that must succeed.
-- Run the end-to-end tests at the end of the epic, only for journeys the changes touch (`operating-principles` §5).
+- Run the end-to-end tests at the end of the story or epic (the end-of-unit run), only for journeys the changes touch (`operating-principles` §5).
 - A local run must never make the user's machine lag: measure the machine first, size the workers to the measured headroom and the heavy-job cap in CLAUDE.md, run at low priority, watch usage during the run, and report the peak (Machine budget, below).
 - Test artefacts stay out of version control: Playwright `test-results/`, `playwright-report/`, `blob-report/`, `playwright/.cache/`, `playwright/.auth/` (holds session state), and the Playwright MCP `.playwright-mcp/` folder must be git-ignored. Check `.gitignore` before the first run; if they are not ignored, add them or tell the orchestrator.
 
@@ -136,7 +136,7 @@ Column 15 of `vmstat` is `id` in procps-ng 4.0.4; check the header on other vers
 1. List the journeys with the selection table; confirm the list and owner.
 2. For each journey, write the steps and success condition from the user's view, plus one failure path.
 3. Build data setup and teardown through APIs; set up stored sessions per role.
-4. Write the test with user-facing selectors and condition waits. Do not run it during the build. In the end-of-epic run, add a flake check for new and changed journeys: repeat them (guidance: at least ten times, `--repeat-each=10`) with the worker count from the machine budget, counting the repeats in that budget. This is part of the one end-of-epic run, not a separate loop; a test that fails any repeat goes to `flaky-test-triage`.
+4. Write the test with user-facing selectors and condition waits. Do not run it during the build. In the end-of-unit run, add a flake check for new and changed journeys: repeat them (guidance: at least ten times, `--repeat-each=10`) with the worker count from the machine budget, counting the repeats in that budget. This is part of the one end-of-unit run, not a separate loop; a test that fails any repeat goes to `flaky-test-triage`.
 5. Configure retries, flake reporting, artifacts, and the browser matrix. Keep any fixed worker number in the shared config for CI only; local runs pass `--workers` from the machine budget.
 6. Report runtime, flaky tests, gaps, and the machine budget with its peaks.
 
@@ -151,7 +151,7 @@ Then: the command that runs the suite, the matrix and its trade-off, and the fla
 ## Quality checklist
 - [ ] Every test maps to a listed critical journey; nothing duplicates a lower-level test.
 - [ ] Selectors use role, label, or text; test IDs are justified; no CSS or XPath structure.
-- [ ] Each test creates its own data and passes alone, in parallel, and in the end-of-epic flake check.
+- [ ] Each test creates its own data and passes alone, in parallel, and in the end-of-unit flake check.
 - [ ] The test artefact folders are git-ignored, or the orchestrator was told.
 - [ ] No fixed sleeps or network-idle waits.
 - [ ] Retried passes are reported as flaky and every flaky test has an owner and ticket.

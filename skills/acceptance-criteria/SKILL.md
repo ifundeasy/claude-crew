@@ -35,7 +35,7 @@ Rule style for simple constraints: a checklist of verifiable statements ("The ex
 7. States: loading, empty, partial, offline, concurrent edit — where relevant.
 8. Non-functional: performance, accessibility, localisation, audit, privacy — where they apply to this story.
 9. Out of scope for this story.
-10. Definition of done, team-wide: code reviewed; criteria covered by automated tests where feasible; documentation updated; accessibility checked; released as agreed (flag or production); monitoring in place; accepted by the product owner. Verify finished work against the criteria with `acceptance-verification`.
+10. Definition of done, team-wide: code reviewed; criteria covered by automated tests where feasible, green in the end-of-unit run; documentation updated; accessibility checked; released as agreed (flag or production); monitoring in place; accepted by the product-manager. Verify finished work against the criteria with `acceptance-verification`.
 
 ## Quality checklist
 - [ ] Every criterion has a pass or fail.
