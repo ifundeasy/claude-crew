@@ -1,0 +1,20 @@
+{
+  "name": "agent-crew",
+  "displayName": "Agent Crew",
+  "version": "0.2.0",
+  "description": "Role-based enterprise agents (senior and above) and the skills they work with, for orchestrated multi-agent work in Claude Code.",
+  "author": {
+    "name": "ifundeasy",
+    "url": "https://github.com/ifundeasy"
+  },
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "skills",
+    "orchestration",
+    "enterprise",
+    "engineering-management"
+  ],
+  "homepage": "https://github.com/ifundeasy/claude-crew",
+  "repository": "https://github.com/ifundeasy/claude-crew"
+}

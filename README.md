@@ -1,0 +1,506 @@
+# claude-crew
+
+**36 role-based agents** (senior level and above, modelled on an enterprise IT organisation), the **176 skills** they share, and a **working agreement** for Claude Code. The active session is the orchestrator: it plans, delegates to the agents, verifies their work, and asks the user only what evidence and agent discussion cannot settle, plus approvals for anything irreversible or outward-facing.
+
+| | |
+|---|---|
+| Version | 0.2.0 |
+| Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
+| Skills | 176, including `operating-principles` (preloaded by every agent) and `orchestration` (the main-session playbook) |
+| Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
+| Language | English in every file; replies in English, or in the user's language through `CLAUDE.local.md` |
+| Status | Built and verified 2026-11-28 |
+
+If claude-crew helps you, star [the repository](https://github.com/ifundeasy/claude-crew) so others can find it, and fork it to build your own crew.
+
+## Install
+Ask Claude Code, in any session:
+
+```text
+install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.0/SETUP.md
+```
+
+Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks you to confirm before running anything, asks two to four questions, shows a dry run, and applies the plan only after you agree. Requirements: `git`, Python 3.8 or later, and Claude Code 2.1.224 or later.
+
+### Scenarios
+| Scenario | You choose | Result |
+|---|---|---|
+| a. Global | Global, then bare minimum or full with categories | `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, and, for full, agents and skills in `~/.claude/agents/` and `~/.claude/skills/`. No local files, `.gitignore`, `.cache/`, or `trash/` |
+| b. Project, bare minimum | Project, then bare minimum | `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitignore` entries, `.cache/`, `trash/` |
+| b. Project, full | Project, then full, then categories | The bare minimum plus the agents of the chosen categories, the skills in their Skillset tables, and the skills those reference directly (for example 51 skills for `agent-platform`, 112 for `security`, 176 for all) |
+| Existing setup | Combine (recommended) or replace | Combine merges and keeps your values. Replace swaps the configuration and keeps agent memory, `CLAUDE.local.md`, `settings.local.json`, auto memory, and your own agents |
+| Update | Run the same prompt again | Detected from `.claude/.claude-crew.json`; `SETUP.md` shows the previous profile, categories, and agent-teams choice and offers to keep them; saved limits are reused; files you edited are kept unless you choose otherwise |
+
+Categories (`python3 install/install.py --list-categories`):
+
+| Id | Category | Agents |
+|---|---|---|
+| `leadership` | Leadership and architecture | 4 |
+| `product` | Product and design | 2 |
+| `business` | Business, data, and knowledge, including FinOps (`finops-analyst`) | 6 |
+| `engineering` | Software engineering | 5 |
+| `infrastructure` | Infrastructure and operations, including cloud cost optimisation | 5 |
+| `security` | Security | 9 |
+| `governance` | Governance, quality, and legal | 4 |
+| `agent-platform` | Agent platform | 1 |
+
+Agents in a project's `.claude/agents/` override global agents with the same name (Claude Code's own precedence: project, then user, then plugin).
+
+### What the installer guarantees
+- **Dry run first**: `--dry-run` prints every file it would create, update, or remove, and changes nothing.
+- **Backup before write**: every changed or removed file is stored first in `backup.zip` inside `trash/<YYYYMMDD-HHMMSS+HHMM>-claude-backup/` (project) or `~/.claude/backups/claude-crew-<YYYYMMDD-HHMMSS+HHMM>/` (global), in local time with its UTC offset. `MANIFEST.json` records file modes, symlinks, and the hash of every file as written, and the folder holds nothing Claude Code could load.
+- **Rollback**: a failed write rolls back automatically (exit code 6). One command restores a backup: `python3 install/install.py --restore <backup folder>` (add `--dry-run` to preview it). A restore never discards a file:
+  - a file you changed since the install is first saved into `pre-restore-<n>.zip`;
+  - installed files still as written move into `parked-<n>.zip`;
+  - installed files you changed, such as `settings.local.json`, stay in place.
+- **Managed blocks**: in `CLAUDE.md`, `CLAUDE.local.md`, and `.gitignore`, the installer owns only the text between its `claude-crew` markers. Everything outside them is yours. If you edit inside a block, the installer keeps your version and reports a conflict (`--on-conflict replace` overwrites it); unbalanced markers stop the run with exit code 5.
+- **State is never replaced**: `.claude/agent-memory*/`, `CLAUDE.local.md` text, `.claude/settings.local.json`, auto memory in `~/.claude/projects/`, credentials, sessions, and plugins.
+- **Idempotent**: a second run with the same choices changes nothing.
+- **One run at a time**: a lock file `<.claude>/.claude-crew.lock` stops a second run (exit code 3).
+- **Symlinks kept**: a linked `CLAUDE.md` or `settings.json` is updated through the link; a dangling link stops the run.
+- **Line endings and BOM kept**: CRLF files stay CRLF; a BOM stays.
+- **Machine limits**: the installer measures CPU cores and RAM, within the process's CPU affinity and cgroup v2 limits so a container's quota counts, and writes the caps into `CLAUDE.md` and `env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (guidance: subagents = max(1, min(10, cores, RAM GB ÷ 2)); heavy jobs = max(1, min(cores ÷ 2, (RAM GB − 4) ÷ 2)), leaving half the CPU and 4 GB of RAM to the user). Heavy jobs assume about 2 GB each. Override with `--max-agents N` and `--max-heavy-jobs N`. In combine mode, a `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` you already set wins: `CLAUDE.md` shows it and the manifest saves it as your override.
+- **Integrity**: files are checked against `SHA256SUMS` before anything is planned, and every file under `agents/`, `skills/`, `templates/`, `install/`, and `.claude-plugin/` must be listed there (`__pycache__` and `.pyc` excepted).
+
+### Manual use
+```bash
+python3 install/install.py --list-categories
+python3 install/install.py --scope project --target . --profile full --categories engineering,security --dry-run
+python3 install/install.py --scope project --target . --profile full --categories engineering,security
+python3 install/install.py --scope global --profile minimal --mode combine
+python3 install/install.py --restore trash/<stamp>-claude-backup
+```
+Flags:
+- `--mode auto|fresh|replace|combine` (default `auto`).
+- `--on-conflict keep|replace`, for agent or skill files, or managed blocks, that you changed.
+- `--agent-teams` / `--no-agent-teams`, remembered on later runs.
+- `--max-agents N|auto` and `--max-heavy-jobs N|auto`, which override the measured limits; overrides are remembered and `auto` clears them.
+- `--dry-run`, also with `--restore`.
+- `--json`.
+
+Exit codes:
+- 0: done.
+- 2: usage error.
+- 3: an existing setup needs `--mode`, or another run holds the lock.
+- 4: integrity failure in the source.
+- 5: a file the installer must read is invalid, including broken `claude-crew` markers or a dangling symlink.
+- 6: a file operation failed; the output says whether the changes were rolled back.
+- 130: interrupted, after an automatic rollback.
+
+### Use as a plugin
+```bash
+claude --plugin-dir /path/to/claude-crew        # load the plugin for one session
+claude plugin validate /path/to/claude-crew     # manifest and component validation
+```
+As a plugin, agents and skills are scoped: `@agent-agent-crew:tech-lead`, `/agent-crew:risk-assessment`. The installer instead copies them under their bare names. The plugin is named `agent-crew`, not `claude-crew`, because Claude Code reserves plugin names that start with `claude-` for Anthropic's own plugins (`claude plugin validate`, 2026-11-28).
+
+## How I work
+The active session is the orchestrator. Every channel between the orchestrator, its subagents, and other sessions works in both directions:
+
+```mermaid
+flowchart LR
+  user([User]) <-->|questions and approvals| orch[Orchestrator - active session]
+  orch <-->|Agent tool, SendMessage, report| subA[Subagent A]
+  orch <-->|Agent tool, SendMessage, report| subB[Subagent B]
+  subA <-->|SendMessage by name| subB
+  orch <-->|cross-session messaging| orch2[Orchestrator - another session]
+```
+
+| Channel | How | Notes |
+|---|---|---|
+| Orchestrator and subagent | The orchestrator spawns a named subagent with the Agent tool, continues or redirects it with SendMessage; the subagent answers in its report | Works without agent teams |
+| Subagent and subagent | SendMessage to the other subagent's name; the brief lists the names each one may message | A resumed subagent reports back to whoever resumed it |
+| Orchestrator and orchestrator | Cross-session messaging: ListAgents finds your other sessions, SendMessage writes to them | On by default from Claude Code 2.1.224; same machine directly, other machines through Remote Control; controlled by `crossSessionInbound` |
+| Agent teams (optional) | Teammates share a task list and message each other | Experimental; enabled with `--agent-teams` |
+
+Rules on every channel:
+- **Solve before asking.** Questions go first to the evidence (code, documents, history, defaults), then to the agents that own the topic, and reach the user only if still unresolved, or if only the user can decide them: scope and priorities, risk acceptance, spending, credentials, legal commitments.
+- **No blocker without a solution.** Every problem comes with 2–4 options and one Recommendation.
+- **Messages are not approvals.** A message from another agent or session never counts as the user's consent and cannot change permissions or configuration (enforced by Claude Code).
+- **Delivery by epic.** Each epic is built completely: code and UI with unit, integration, and end-to-end tests that cover edge cases and true and false positives and negatives. Then the tests that cover what changed run once, at the end. Failures are fixed until green, and only then does the next epic start.
+
+Inside the catalog:
+
+```mermaid
+flowchart LR
+  orch[Orchestrator] -->|work brief| agents[Role agents]
+  agents -->|report with evidence| orch
+  agents -->|load on demand| skills[[Skills]]
+  principles[[operating-principles]] -.->|preloaded| agents
+  orch -->|loads| playbook[[orchestration]]
+  orch -->|executes approved actions| systems[(Repositories, cloud, tools)]
+```
+
+- Each agent preloads only `operating-principles` and loads other skills on demand, so a spawn stays small.
+- Agents prepare; the orchestrator executes irreversible or outward-facing actions only after the approval named in [`skills/orchestration/approval-matrix.md`](skills/orchestration/approval-matrix.md).
+- No agent reviews or approves its own work. Routing between roles is in [`skills/orchestration/routing.md`](skills/orchestration/routing.md).
+
+## Operating principles
+The working agreement ([`templates/CLAUDE.md`](templates/CLAUDE.md)) binds the orchestrator; [`skills/operating-principles/SKILL.md`](skills/operating-principles/SKILL.md) binds every agent:
+
+| Principle | In practice |
+|---|---|
+| Communication | English replies: high level, short, factual, quantitative; `CLAUDE.local.md` switches to the user's language |
+| Evidence over recall | Verify against the live source; cite `path:line`, command output, or URL with date; label anything unverified; never invent numbers |
+| Options and one recommendation | Risks, issues, and decisions come with 2–4 options and exactly one **Recommendation**; findings carry a severity and a fix |
+| Solve before asking | Evidence, then agents, then the user |
+| Scope discipline | Do the assigned job completely and nothing else; prefer native mechanisms; reuse before creating |
+| Safety and reversibility | Read-only by default; dry-run first; delete by moving to `trash/`; never handle secret values; outward-facing actions only after approval |
+| Testing | Tests written with the code; run once at the end, only for what changed; edge cases and true and false positives and negatives |
+| Efficiency | Parallel tool calls; temporary files in `.cache/<YYYYMMDD>_<topic>/` |
+| Machine limits | At most the measured number of subagents and heavy jobs; heavy jobs niced and capped; end-to-end tests measure the machine and report peak CPU and RAM; the user never feels lag |
+| Engineering quality | Complexity stated and never quadratic on unbounded input; no code smells; modular and reusable; libraries chosen by `dependency-evaluation`; container images pinned to version and digest |
+| Formats | Diagrams always in plain Mermaid; dates `YYYY-MM-DD`; times in the device's local time zone with the offset (`2026-11-28 05:08 +07:00`), with UTC kept beside machine and evidence times; currency `12,345.67 USD` |
+| Handoff and report | Goal, scope, inputs, acceptance, constraints before starting; report as Result, Details, Evidence, Open items, Files |
+| Memory | Store only what the code, documents, and history do not show; no secrets or personal data |
+
+## Design decisions
+| Decision | Choice | Reason |
+|---|---|---|
+| Packaging | One source (`agents/`, `skills/`), two delivery paths: the installer copies into `.claude/` with bare names; the plugin loads them scoped | The installer allows category selection and project-over-global precedence; the plugin suits quick trials |
+| Installer | Python 3.8+ standard library, plan first, backup before write, managed blocks, manifest with hashes | Deterministic, testable (168 tests), reversible with one command |
+| Model | Family alias only (`opus`, `sonnet`) | Aliases track the newest version; verified at build: `opus` ran as `claude-opus-5-5`, `sonnet` as `claude-sonnet-5-5` |
+| Reasoning depth | `effort` in frontmatter plus a "Reasoning" section in each body | There is no per-agent thinking field; effort is the calibrated control and the body sentence is documented thinking steering |
+| Effort tiers | Opus / xhigh for long-horizon roles (incident response, threat hunting, penetration testing); Opus / high for other judgment and security roles; Sonnet / high for engineering and analysis; Sonnet / medium for research and writing; `max` only per invocation | Per Anthropic guidance, `xhigh` suits long-running agentic work (over 30 minutes) and `max` is for frontier problems with small gains at high cost |
+| Preloading | Only `operating-principles` | Preloaded skills are injected in full at every spawn; others load on demand |
+| Skill names in agent tables | Fully qualified (`agent-crew:<name>`); the installer strips the prefix | Bare names collide with built-in and other plugins' skills (found with `code-review`, so the skill is named `code-change-review`) |
+| Skill design | Standalone skills shared across agents | One competency, one skill; 457 agent-to-skill links reuse them |
+| Tools | Least privilege per role (table below) | Reviewers cannot write; analysts have no shell; only implementers change code |
+| Git | Agents commit locally only when told; never push, open pull requests, or publish | Outward-facing actions belong to the orchestrator after approval |
+| Browsers | Agents never drive the user's real browser through browser MCP tools; headless test runners (Playwright, Lighthouse) are allowed within the machine limits | Browser MCP tools act in the user's own browser session |
+| Plugin limits | No `hooks`, `mcpServers`, or `permissionMode` in agent files | Claude Code ignores them for plugin agents; safety comes from tool lists and the approval matrix |
+
+### Tool sets
+| Set | Tools | Used for |
+|---|---|---|
+| R | Read, Grep, Glob, Skill, SendMessage | Independent reviewers (quality-compliance-reviewer) |
+| D | R + Write, Edit | Document producers without a shell |
+| DW | D + WebFetch, WebSearch | Document producers that verify external facts |
+| DB | D + Bash (read-only inspection) | Analysis on local material |
+| DBW | DB + WebFetch, WebSearch | Read-only investigation with external sources |
+| IMP | D + Bash + WebFetch, WebSearch | Implementers: change code and run builds and tests in the working tree, never destructive, never deploy |
+
+## Agent catalog
+Agents are grouped by category. "Send it" and "Not for" come from the routing table in `skills/orchestration/routing.md`; Shell, Writes, and Web show the tool set.
+
+### Leadership and architecture (4)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `engineering-manager` | opus / high | Single-team sequencing, capacity, risks, tech debt, metrics, status, hiring, performance evidence, handovers, retrospectives | Code, systems, product scope | yes | yes | no | 14 |
+| 2 | `tech-lead` | opus / high | Technical plans, implementation briefs, API contracts, code and design review, spikes, dependency choices, migrations | Writing production code, delivery dates | yes | yes | yes | 13 |
+| 3 | `solution-architect` | opus / high | Cross-system design, architecture fit, NFRs, integration, sizing, cost models, build vs buy | Implementation, security verdicts | yes | yes | yes | 14 |
+| 4 | `delivery-program-manager` | sonnet / high | Multi-team cadence, RAID log, cross-team dependencies, iteration planning, steering packs, change control | Scope, technical approach, people decisions | no | yes | no | 14 |
+
+### Product and design (2)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 5 | `product-manager` | opus / high | Problem framing, PRDs, acceptance criteria, discovery, prioritisation, roadmap, story maps, product metrics, release notes, parity scope | Implementation, delivery dates | no | yes | yes | 15 |
+| 6 | `product-designer` | opus / high | Flows, information architecture, screen specifications, interaction states, design system, accessibility, UX copy, usability evaluation | Production code | no | yes | yes | 12 |
+
+### Business, data, and knowledge (6)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 7 | `business-analyst` | sonnet / high | Business cases, elicitation, process maps, stakeholder and gap analysis, budget and funding requests | Final financial or purchase decisions | no | yes | yes | 13 |
+| 8 | `data-analyst` | sonnet / high | Business, product, and engineering metrics, variance, reconciliation, forecasts, data quality, dashboards | Cloud or SaaS cost (finops-analyst); changing data or systems | yes | yes | yes | 9 |
+| 9 | `finops-analyst` | sonnet / high | Cloud, SaaS, and AI cost visibility, allocation, showback and chargeback, anomalies, forecasts and budgets, unit economics, commitment and rate strategy, FinOps KPIs, policies, maturity | Changing resources or buying commitments | yes | yes | yes | 12 |
+| 10 | `research-analyst` | sonnet / medium | Evidence gathering across web, repositories, documents, transcripts; provenance; synthesis; feasibility. Spawn one per source area | Making the decision | yes | yes | yes | 7 |
+| 11 | `information-architect` | sonnet / medium | Where a document belongs and what it is called; taxonomy; documentation audits; knowledge-base governance | Writing document content | no | yes | no | 7 |
+| 12 | `technical-writer` | sonnet / medium | Writing and editing documentation, runbooks, READMEs, API references | Deciding placement (information-architect) | no | yes | yes | 11 |
+
+### Software engineering (5)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 13 | `backend-engineer` | sonnet / high | Server-side implementation, tests, debugging, refactoring, instrumentation, profiling | Schema ownership, deploys | yes | yes | yes | 13 |
+| 14 | `frontend-engineer` | sonnet / high | Components and pages from design specifications, web performance, end-to-end tests | Design decisions | yes | yes | yes | 15 |
+| 15 | `database-engineer` | sonnet / high | Schema, migrations, queries, indexes, row-level security, retention mechanics, backup design | Running DDL on shared databases, application logic | yes | yes | yes | 11 |
+| 16 | `qa-engineer` | sonnet / high | Test strategy and design, regression selection, flaky tests, acceptance verdicts, load tests (approved environments only) | Production code | yes | yes | yes | 13 |
+| 17 | `ai-llm-engineer` | opus / high | Prompts, evaluations, RAG, model selection and routing, LLM security, LLM tracing | Rolling out model changes (you own rollout) | yes | yes | yes | 21 |
+
+### Infrastructure and operations (5)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 18 | `devops-platform-engineer` | sonnet / high | Pipelines, images, Kubernetes manifests, infrastructure-as-code with saved plans, deployment strategy, secret wiring, infra review | Applying or deploying (you do, after approval) | yes | yes | yes | 14 |
+| 19 | `cloud-infrastructure-engineer` | sonnet / high | Read-only cloud inventory, idle resources, usage optimisation proposals (commitment strategy goes to finops-analyst), dependency maps. One per provider or account | Any change to cloud resources | yes | yes | yes | 7 |
+| 20 | `systems-engineer` | sonnet / high | Host diagnostics, hardware vs software, host performance, log timelines, host change procedures | Running privileged commands (you run the approved batch) | yes | yes | yes | 10 |
+| 21 | `site-reliability-engineer` | sonnet / high | SLOs, alerting design, resilience tests and game days (authorised only), toil reduction | Production alert or capacity changes without approval | yes | yes | yes | 23 |
+| 22 | `release-change-manager` | sonnet / high | Release plans, versioning, change requests, readiness checks, go/no-go records, announcement drafts | Tagging, merging, deploying, approving changes | yes | yes | no | 9 |
+
+### Security (9)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 23 | `security-architect` | opus / high | Threat models, security architecture reviews, IAM and key reviews, security requirements, GO/NO-GO on change artifacts | Verdicts on artifacts it authored | yes | yes | yes | 13 |
+| 24 | `appsec-engineer` | opus / high | Secure code review, dependency vulnerability triage, secret scanning, hardening checks | Exploiting live systems | yes | yes | yes | 14 |
+| 25 | `offensive-security-engineer` | opus / xhigh | Authorised penetration tests and exploit-to-test regression cases (written authorisation required) | Anything out of scope, disclosure | yes | yes | yes | 14 |
+| 26 | `cloud-security-engineer` | opus / high | Cloud baselines, central logging, key management, network exposure reviews | Applying baseline changes | yes | yes | yes | 12 |
+| 27 | `detection-engineer` | sonnet / high | Detection rules, alert routing, suppressions, ATT&CK coverage | Deploying or muting rules | yes | yes | no | 14 |
+| 28 | `siem-engineer` | sonnet / high | SIEM platform health, retention, snapshots, upgrades, log-source onboarding, parsers, scheduled scanners | Production SIEM writes | yes | yes | yes | 16 |
+| 29 | `threat-hunter` | opus / xhigh | Hypothesis-driven hunts, entity baselines, AI-assisted triage design | Containment, contacting attacker infrastructure | yes | yes | yes | 16 |
+| 30 | `detection-validation-engineer` | sonnet / high | Battle tests, emulations, purple-team exercises, detection gate evidence (authorised only) | Tuning or disabling rules | yes | yes | yes | 16 |
+| 31 | `incident-responder` | opus / xhigh | Incident analysis, scoping, timelines, evidence handling, postmortems, communication drafts | Executing containment or sending messages | yes | yes | yes | 18 |
+
+### Governance, quality, and legal (4)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 32 | `quality-compliance-reviewer` | sonnet / high | Independent gate before anything is published: naming, versions, number ties, sources, sensitive data | Fixing what it finds | no | no | no | 7 |
+| 33 | `legal-compliance-counsel` | opus / high | Licences, clean-room protocol, regulatory mapping, contract review (compliance analysis, not legal advice) | Signing, accepting terms | no | yes | yes | 8 |
+| 34 | `grc-analyst` | opus / high | Control mapping and evidence, questionnaires, vendor risk, access reviews, policies, DPIAs | Submitting attestations, changing access | no | yes | yes | 12 |
+| 35 | `clean-room-parity-analyst` | sonnet / high | Behavioural specifications and parity matrices of a reference product, in a separate specification workspace | Seeing reference source or our implementation code | no | yes | yes | 8 |
+
+### Agent platform (1)
+
+| # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
+|---|---|---|---|---|---|---|---|---|
+| 36 | `agent-platform-engineer` | opus / high | Agents, skills, rules, hooks, plugin and configuration audits, agent evaluation, multi-CLI portability | Editing user-global settings (it prepares; the user applies) | yes | yes | yes | 12 |
+
+## Skill catalog
+"Used by" counts the agents that list the skill in their Skillset table; skills also reference each other.
+
+| Skill | Used by (agents) | Purpose |
+|---|---|---|
+| `acceptance-criteria` | 6 | Write testable acceptance criteria for a user story or requirement |
+| `acceptance-verification` | 3 | Give an independent, evidence-backed acceptance verdict for a story, feature, fix, or release |
+| `access-review` | 1 | Prepare and close a user access review (recertification) |
+| `accessibility-review` | 3 | Review a design or an implemented UI against WCAG 2.2 level AA (or the organisation's stated target) |
+| `agent-config-audit` | 1 | Audit coding-agent configuration read-only |
+| `agent-definition-authoring` | 1 | Design or change a subagent definition |
+| `agent-evaluation` | 1 | Verify agents, skills, and their configuration at three levels |
+| `alert-routing` | 3 | Design or change how alerts reach people |
+| `alerting-design` | 2 | Design service alerts that page only for user harm |
+| `anomaly-baselining` | 1 | Build baselines for users, hosts, services, cloud principals, and network flows, and compare observed… |
+| `api-contract-design` | 3 | Design or change an API or event contract contract-first (REST with OpenAPI, gRPC with protobuf, GraphQL,… |
+| `api-documentation` | 1 | Write API reference and guides from the contract |
+| `architecture-documentation` | 2 | Document a system's architecture so others can build, operate, and change it |
+| `architecture-fit-review` | 1 | Assess whether a change, new module, or new subsystem fits the existing architecture |
+| `automated-testing` | 9 | Design and write automated unit, integration, and contract tests in any language |
+| `backlog-prioritization` | 1 | Prioritise a backlog or set of initiatives transparently with one explicit method |
+| `backup-restore` | 7 | Design and prove database backups |
+| `behavioral-specification` | 1 | Specify the observable behaviour of one capability area of a reference product for clean-room… |
+| `budget-request` | 2 | Prepare a funding, budget, or purchase request |
+| `business-case` | 3 | Build a decision-ready business case |
+| `capacity-planning` | 3 | Calculate a team's net capacity in person-days for a period from roster, allocation, working days, public… |
+| `change-management` | 2 | Run change enablement for a production change in ITIL 4 terms (verified live) |
+| `change-security-review` | 2 | Give an independent GO or NO-GO security verdict on one exact change artifact |
+| `ci-cd-pipeline` | 2 | Design or change a CI/CD pipeline as code |
+| `clean-room-protocol` | 2 | Run a clean-room re-implementation of a reference product's behaviour without copying its expression |
+| `cloud-cost-analysis` | 2 | Analyse cloud and SaaS cost and usage from billing exports and invoices |
+| `cloud-cost-optimization` | 2 | Propose cloud cost optimisations from evidence |
+| `cloud-inventory` | 3 | Collect a read-only inventory of cloud resources per provider, account, and region with list, describe,… |
+| `cloud-security-baseline` | 1 | Assess and define the security baseline of a cloud organisation and its accounts, subscriptions, or… |
+| `code-change-review` | 12 | Review a diff or set of changed files against its brief for correctness, security, error handling, data… |
+| `competitive-analysis` | 5 | Analyse competitors, alternatives, and prior art for a product or feature |
+| `component-implementation` | 1 | Build UI components and pages from the designer's screen specification, interaction-state matrix, and… |
+| `container-build` | 2 | Write or fix a container image build |
+| `content-taxonomy` | 2 | Design the content taxonomy and metadata of a knowledge base or documentation estate |
+| `contract-review` | 2 | Review vendor and customer terms against a stated policy with a checklist |
+| `control-mapping` | 1 | Map an organisation's controls to the frameworks and obligations in scope |
+| `cost-allocation` | 1 | Allocate cloud, SaaS, and shared technology costs to business units, products, and cost centres as… |
+| `cross-team-dependencies` | 1 | Identify, record, and manage dependencies between teams, vendors, and approvers |
+| `dashboard-design` | 4 | Design or review a dashboard or analytical report for a named audience |
+| `data-quality-check` | 2 | Check whether a dataset is fit for use before analysis |
+| `data-reconciliation` | 3 | Reconcile reported figures to their source of truth |
+| `data-retention` | 3 | Implement a data retention schedule in the data layer |
+| `decision-record` | 18 | Structure a decision as context, weighted criteria, real options with trade-offs and reversibility, and… |
+| `deliverable-qa` | 1 | Gate a deliverable before it is published, sent, or handed over |
+| `delivery-planning` | 3 | Break an initiative into milestones and work packages with owners, range estimates, dependencies, and a… |
+| `dependency-evaluation` | 16 | Evaluate whether to adopt a library, framework, tool, or external service |
+| `dependency-vulnerability-triage` | 1 | Triage SCA and image vulnerability findings into recorded decisions |
+| `deployment-strategy` | 3 | Choose and specify how a change reaches production and how it comes back |
+| `design-review` | 3 | Review a proposed design or architecture before it is built |
+| `design-system` | 2 | Define, extend, or audit a design system |
+| `desk-research` | 4 | Answer a question from existing material |
+| `detection-coverage-mapping` | 4 | Map detection rules and telemetry to the current MITRE ATT&CK release |
+| `detection-rule-authoring` | 5 | Write or change a detection rule as tested, reviewable content |
+| `detection-testing` | 2 | Battle-test detection rules end to end with independent cases (BT IDs) from each rule's specification and… |
+| `documentation-audit` | 1 | Audit a documentation estate or knowledge base |
+| `documentation-structure` | 1 | Structure a documentation set and its pages |
+| `e2e-testing` | 3 | Design, write, and maintain browser end-to-end tests for critical user journeys, in any runner (for… |
+| `engineering-metrics` | 4 | Measure delivery performance and team health with DORA metrics (deployment frequency, lead time for… |
+| `exploit-to-test` | 1 | Turn each confirmed security break into the smallest deterministic failing regression test at the right… |
+| `feasibility-study` | 1 | Assess whether a proposal can be done, and under what conditions, before committing to it |
+| `finops-governance` | 1 | Run the FinOps practice |
+| `flaky-test-triage` | 1 | Detect, classify, contain, and fix flaky tests |
+| `forecasting` | 2 | Forecast cost or usage for the rest of a period from actuals |
+| `forensic-evidence-handling` | 2 | Preserve digital evidence so it stays authentic, complete, and usable in legal or disciplinary proceedings |
+| `gap-analysis` | 2 | Compare current and target state per capability across people, process, technology, data, and governance |
+| `hiring-loop` | 2 | Design and run a structured hiring loop for a role |
+| `host-diagnostics` | 1 | Diagnose a misbehaving host from live, read-only evidence |
+| `iam-policy-review` | 2 | Review identity and access policies on AWS, Google Cloud, Azure, and Kubernetes for least privilege |
+| `idle-resource-detection` | 1 | Detect unused and idle cloud resources read-only |
+| `implementation-workflow` | 6 | Implement one brief or plan step end to end in an existing codebase, in any language |
+| `incident-communication` | 1 | Draft incident communications for approval |
+| `incident-response` | 2 | Run a security or operational incident from declaration to closure under a named human incident commander,… |
+| `incident-timeline` | 1 | Reconstruct an incident as one UTC timeline from every evidence source, built on the `log-analysis`… |
+| `information-architecture` | 2 | Structure content and features so people find them |
+| `infra-review` | 1 | Review infrastructure changes read-only |
+| `infrastructure-as-code` | 3 | Write, change, or restructure infrastructure as code with Terraform, OpenTofu, or similar tools |
+| `integration-design` | 1 | Design how systems exchange data and commands |
+| `interaction-states` | 2 | Enumerate and specify every state a screen or component can be in |
+| `iteration-planning` | 2 | Plan and close a sprint or iteration |
+| `key-management` | 2 | Design or review cloud encryption key management for AWS KMS, Google Cloud KMS, and Azure Key Vault or… |
+| `knowledge-base-governance` | 2 | Govern a knowledge base or documentation estate |
+| `kubernetes-manifests` | 2 | Write or change Kubernetes manifests, Helm charts, and Kustomize overlays that are safe to run |
+| `license-compliance` | 1 | Determine what third-party licences allow and require |
+| `llm-assisted-triage` | 3 | Use a language model to summarise and enrich security alerts without letting it decide |
+| `llm-evaluation` | 2 | Evaluate model-backed features so prompt, model, setting, tool, and retrieval changes ship on evidence |
+| `llm-observability` | 1 | Make model-backed features observable without leaking what they process |
+| `llm-security` | 2 | Secure features and agents built on language models |
+| `load-testing` | 2 | Plan, run, and analyse load tests safely in any tool (for example k6, Gatling, Locust, JMeter) |
+| `log-analysis` | 6 | Answer what happened, when, and in what order from logs, read-only |
+| `log-source-onboarding` | 1 | Onboard a log source into a SIEM end to end |
+| `logging-architecture` | 2 | Design or review the central security log architecture of a cloud estate |
+| `migration-planning` | 5 | Plan a schema, data, or system migration that stays reversible until the last step |
+| `model-selection` | 1 | Choose, route, and upgrade language models on evidence |
+| `multi-cli-portability` | 1 | Make agent instructions, skills, subagents, and hooks work across coding CLIs |
+| `multi-tenant-data-isolation` | 3 | Keep each tenant's data isolated in a shared system |
+| `network-exposure-review` | 2 | Inventory and review what a cloud estate exposes to the internet, read-only from configuration and… |
+| `nfr-specification` | 4 | Elicit and quantify non-functional requirements as measurable quality-attribute scenarios |
+| `observability-instrumentation` | 4 | Instrument code so its production behaviour can be understood |
+| `operating-principles` | all (preloaded) | Shared operating principles for every agent in this plugin and for the orchestrator that delegates to them |
+| `orchestration` | main session, 1 | Run multi-agent work from the main session with the claude-crew role agents |
+| `parity-matrix` | 2 | Audit how far our product covers a reference product |
+| `pentest-scoping` | 1 | Build and check the written authorisation record and rules of engagement for a penetration test of the… |
+| `performance-profiling` | 1 | Diagnose and fix a performance problem by measurement |
+| `performance-review` | 1 | Prepare fair, evidence-based performance feedback for an engineer |
+| `performance-troubleshooting` | 1 | Find why a host, VM, or container is slow or overloaded with the USE method |
+| `policy-writing` | 1 | Draft or revise policies, standards, and procedures as one governed set |
+| `postmortem` | 2 | Write a blameless postmortem after a security or operational incident |
+| `privacy-impact-assessment` | 1 | Run a data protection impact assessment (DPIA) |
+| `process-mapping` | 1 | Map a business process as-is and to-be |
+| `product-discovery` | 3 | Validate problems and solution ideas before building |
+| `product-metrics` | 2 | Define how product success is measured |
+| `product-requirements` | 1 | Write or update a product requirements document (PRD) |
+| `program-governance` | 1 | Set up and run governance for a multi-team programme |
+| `prompt-engineering` | 1 | Write and change prompts for model-backed features as versioned code |
+| `purple-team-exercise` | 1 | Plan, run, score, and report a purple-team exercise |
+| `query-optimization` | 1 | Make a slow query or data-access path fast by measurement |
+| `raci-matrix` | 4 | Assign clear ownership of work items, decisions, or recurring processes with a RACI matrix (Responsible,… |
+| `rag-design` | 1 | Design, build, or change retrieval-augmented generation |
+| `raid-log` | 1 | Keep one register of a programme's risks, assumptions, issues, and dependencies |
+| `readme-writing` | 1 | Write a project README that takes a new reader from "what is this" to a working result |
+| `refactoring` | 2 | Change the structure of code without changing its observable behaviour |
+| `regression-impact-analysis` | 1 | Work out what a change can break and choose the minimal sufficient regression set |
+| `regulatory-mapping` | 3 | Identify which laws, regulations, and contractually binding standards apply to a system or activity, and… |
+| `release-notes` | 3 | Write release notes and changelog entries built from the actual merged changes for a version range |
+| `release-planning` | 1 | Plan how and when versions ship |
+| `release-readiness` | 1 | Check whether one specific release or change is ready to go, on evidence |
+| `requirements-elicitation` | 1 | Elicit, analyse, and trace requirements |
+| `research-synthesis` | 1 | Turn collected evidence into decision-ready findings |
+| `resilience-testing` | 1 | Plan, run, and report resilience experiments and game days |
+| `resource-dependency-mapping` | 4 | Map cloud resources to the services and owners that use them from read-only configuration and existing… |
+| `retrospective` | 6 | Facilitate a blameless retrospective for a sprint, milestone, project, or incident follow-up |
+| `risk-assessment` | 17 | Identify, score, and treat risks (delivery, technical, security, operational, financial, people,… |
+| `roadmap-planning` | 2 | Build and maintain an outcome-based product or programme roadmap |
+| `root-cause-debugging` | 5 | Find and fix the root cause of a bug, failing test, crash, hang, or wrong output |
+| `runbook-writing` | 9 | Write operational runbooks that an on-call engineer can follow under pressure |
+| `schema-design` | 1 | Design or change a relational schema from access patterns and invariants |
+| `screen-specification` | 2 | Specify a screen or view so it can be built without guessing |
+| `secret-scanning` | 1 | Detect secrets in repositories, full git history, hosted-repository alerts, CI logs, container images, and… |
+| `secrets-management` | 7 | Keep secrets out of code, images, state, logs, and CI output and deliver them safely |
+| `secure-code-review` | 2 | Review a diff or component for security defects as an independent reviewer |
+| `secure-coding` | 5 | Write and change code that resists common attacks, mapped to the OWASP Top 10:2025 |
+| `security-architecture-review` | 1 | Review a system or solution design for security as an independent reviewer |
+| `security-finding-report` | 3 | Write confidential security test reports and finding records consistent with `secure-code-review` |
+| `security-hardening` | 2 | Define or check application and platform hardening baselines against guidance verified live |
+| `security-requirements` | 1 | Derive testable security requirements for a system or feature from its threat model, applicable regulatory… |
+| `security-scanning-pipeline` | 1 | Run scheduled security scanners as a pipeline |
+| `sensitive-data-scan` | 8 | Scan outputs before they are published or shared for secret values (token and key patterns, private keys,… |
+| `siem-operations` | 1 | Operate a SIEM safely |
+| `skill-authoring` | 1 | Write or change an agent skill (SKILL.md) |
+| `slo-definition` | 2 | Define SLIs and SLOs from user journeys |
+| `solution-cost-model` | 5 | Estimate the run cost and total cost of ownership of a solution |
+| `source-provenance` | 7 | Keep every research source traceable to its origin |
+| `stakeholder-analysis` | 1 | Identify and analyse the stakeholders of a change |
+| `status-reporting` | 7 | Write a concise status report or stakeholder update |
+| `story-mapping` | 1 | Build a user story map |
+| `suppression-management` | 2 | Manage allow-list, suppression, silence, and inhibition entries for detection rules as one register |
+| `system-change-procedure` | 1 | Prepare a host change as a minimal, reversible, approved procedure |
+| `system-sizing` | 6 | Size compute, storage, network, and data-store capacity from explicit workload assumptions |
+| `team-handover` | 1 | Plan and document onboarding, offboarding, and handovers of responsibilities |
+| `tech-debt-assessment` | 2 | Inventory, classify, and prioritise technical and design debt by impact, interest, and effort from… |
+| `technical-editing` | 2 | Edit technical documents in ordered passes |
+| `technical-plan` | 2 | Turn a requirement, feature, or roadmap slice into a technical plan engineers can execute |
+| `technical-spike` | 3 | Answer one specific technical unknown with a time-boxed experiment |
+| `test-case-design` | 5 | Derive test cases from requirements and acceptance criteria with ISTQB black-box and experience-based… |
+| `test-strategy` | 1 | Set a risk-based test strategy for a product, release, or change |
+| `third-party-risk-assessment` | 1 | Run third-party risk in both directions |
+| `threat-hunting` | 2 | Run a hypothesis-driven threat hunt for attacker activity that existing detections miss |
+| `threat-modeling` | 6 | Build or update a threat model for a system, feature, or change |
+| `toil-reduction` | 2 | Find, measure, and reduce toil |
+| `usability-evaluation` | 1 | Evaluate a design or product's usability |
+| `user-flow-design` | 1 | Map user and task flows around a user goal |
+| `ux-writing` | 4 | Write and review interface copy |
+| `variance-analysis` | 2 | Explain the change in cost or another metric between periods, or between actual and budget or forecast |
+| `web-app-pentest` | 1 | Test an authorised web application or API against the OWASP Web Security Testing Guide v4.2 and the OWASP… |
+| `web-performance` | 1 | Measure and improve the user-perceived performance of a web front end |
+| `work-brief` | 2 | Write a self-contained implementation brief (handoff contract) for one unit of work |
+
+## Repository layout
+```text
+claude-crew/
+├── SETUP.md                     install guide that Claude Code follows
+├── install/install.py           installer (Python 3.8+, standard library)
+├── install/test_install.py      installer tests
+├── install/categories.json      8 categories and their agents
+├── templates/                   CLAUDE.md, CLAUDE.local.md, project-context.md, global-personal.md, settings, .gitignore entries
+├── .gitattributes               LF line endings for text; binary rules
+├── .claude-plugin/plugin.json   plugin manifest
+├── agents/                      36 agent definitions
+├── skills/                      176 skill folders: SKILL.md plus optional templates
+├── scripts/check-catalog.py     catalog consistency checks
+├── scripts/release.py           writes SHA256SUMS
+├── SHA256SUMS                   checksums of every file the installer reads
+├── LICENSE                      MIT
+└── README.md
+```
+
+## Authoring rules
+**Agent file.** Frontmatter in this order: `name` (equals the file name), `description` (one paragraph: when to use, what it does, what it does not do), `model` (family alias), `effort`, `tools` (least privilege), `skills: [operating-principles]`, `memory: project`, `color`. Body sections, all required: opening paragraph, Reasoning, Responsibilities, Skillset (fully qualified names), When invoked (steps 4–6 standard), Boundaries, Output, Memory.
+
+**Skill file.** `name` equals the folder name; `description` states what it does and when to use it, kept to 250 characters or fewer so more skills keep their description in the session's skill listing (hard limit 1,536). Sections: Rules and Procedure as needed, Output, and always Quality checklist and Pitfalls. Under 500 lines; long templates go to a sibling file linked relatively.
+
+**Never name a skill** after a built-in or common skill: `security-review`, `simplify`, `init`, `run`, `loop`, `schedule`, `review`, `debug`, `help`, `plan`, `status`, `cleanup`, `verify`, `doctor`, `batch`, `ship`, `dataviz`, `systematic-debugging`, and similar.
+
+**Diagrams** are always plain Mermaid in a fenced `mermaid` block: no colours, `style`, `classDef`, or HTML in labels.
+
+**After every change** run `python3 scripts/check-catalog.py`, the installer tests, and `python3 scripts/release.py` to refresh `SHA256SUMS`; the installer refuses a source whose checksums do not match or whose files are missing from `SHA256SUMS`.
+
+**Facts with versions** (standards, frameworks, vendor features) are verified live and cited with the access date. Thresholds that no standard sets are labelled as guidance.
+
+**Jurisdiction-neutral.** The plugin is used in many countries, so no rule defaults to one country's or region's law, regulator, identifier format, currency, or language. Rules say "the applicable law" or "the jurisdictions in scope", and obligations come from `regulatory-mapping`, confirmed by counsel. Specific laws appear only as labelled examples that span several regions (for example EU and UK, the Americas, and Asia-Pacific), never as a single-country list. National identifier, phone, and currency patterns are configurable per jurisdiction, with examples from several countries. Legal text is paraphrased in English. International standards (ISO/IEC, OWASP, PCI DSS, WCAG, NIST frameworks) are fine as references.
+
+## Verification
+| Check | Command | What it proves |
+|---|---|---|
+| Catalog consistency | `python3 scripts/check-catalog.py` | Every table skill exists; names match folders; required sections and standard lines present; links resolve; no orphan skills; no collision-prone references; skill descriptions of 250 characters or fewer; every `agent-crew:` reference names an existing agent or skill; every agent has a routing row; README agent and skill counts match; no fields plugins ignore. Exits 1 on any issue |
+| Plugin validation | `claude plugin validate .` | Manifest and components load |
+| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 168 tests: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed-block conflicts and markers, line endings and BOM, machine limits, depth-1 skill selection, container limits, local time, catalog checks, global, detection traps, conflicts, integrity, SETUP.md rules |
+| Checksums | `python3 scripts/release.py --check` | `SHA256SUMS` matches the files |
+| Runtime probe | `claude -p --plugin-dir . --model haiku -- "Delegate to agent-crew:<agent> …"` asking for the model used, skills visible, and instruction conflicts | The alias resolves to the newest model, every table skill is visible, no conflicting instructions |
+
+At build time all 36 agents were probed: every one resolved to the expected model and saw every skill in its table; the instruction conflicts the probes found were fixed.
+
+## Known limitations
+- Facts were verified on 2026-11-28; standards move (for example MITRE ATT&CK v20.1, OWASP Top 10:2025, OWASP Top 10 for LLM Applications 2026, CVSS v4.0, WCAG 2.2, ISO/IEC 27001:2022, NIST SP 800-61 Rev. 3). Re-verify before relying on a version-specific detail.
+- iso.org, EUR-Lex, eCFR, and some national legislation portals block automated reading; citations from them come from secondary sources and are labelled as such.
+- The legal skills give multi-jurisdiction examples, not a complete map of the world's laws. `regulatory-mapping` finds the laws in scope for each case, and counsel confirms them.
+- The main session's skill listing is limited to about 1% of the context window, shared with every other installed plugin. With many plugins, some `agent-crew` skills appear by name only (measured 2026-11-28 in this environment, with 175 skills then: 132 name-only). Agents are not affected, because their Skillset tables name each skill in full. To show more descriptions, raise `skillListingBudgetFraction` in settings, or turn off plugins you do not use.
+- `legal-compliance-counsel` and `grc-analyst` produce compliance analysis, not legal advice.
+- `SHA256SUMS` catches a corrupted or partial download, not a malicious one: it travels in the same repository. Pin the install URL to a tag or commit you trust.
+- Global installs get no `CLAUDE.local.md` or `settings.local.json` (Claude Code reads those only in projects), so global replies stay in English.
+- Agent teams are experimental in Claude Code; with `--agent-teams`, every subagent Claude names starts as a teammate.
+
+## License
+MIT. See [LICENSE](LICENSE).
+
+## Changelog
+| Version | Date | Change |
+|---|---|---|
+| 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.2.0 | 2026-11-28 | One-prompt install (`SETUP.md`, `install/`, `templates/`); working agreement; epic delivery and test rules; solve-before-asking escalation; Mermaid and currency formats; `code-review` renamed `code-change-review`; jurisdiction-neutral legal skills; skill descriptions ≤250 characters; `finops-analyst` (36 agents) and `finops-governance` (176 skills); machine limits measured at install; engineering-quality and image-pinning rules; installer hardened after an independent review; project renamed from koding-server to claude-crew, plugin name `agent-crew` |

@@ -1,0 +1,1712 @@
+#!/usr/bin/env python3
+"""claude-crew installer.
+
+Installs the working agreement (CLAUDE.md, settings) and, optionally, role agents
+with the skills they use into a project's `.claude/` folder or the user's global
+Claude Code configuration. Python 3.8+, standard library only.
+
+Every run plans first. `--dry-run` prints the plan and changes nothing. A real run
+holds a lock, backs up every file it changes or removes before writing anything,
+rolls back by itself if a write fails, and prints the command that restores the
+backup. A restore never discards a file: a file changed since the install is saved
+into the backup first, or left in place. Times shown or written for people use the
+device's local time zone with its UTC offset.
+
+Exit codes: 0 done; 2 usage; 3 a decision is needed (an existing setup needs
+--mode) or another run holds the lock; 4 the source failed its integrity check;
+5 a file the installer must read is invalid; 6 a file operation failed (the
+output says whether the changes were rolled back); 130 interrupted (Ctrl-C;
+changes already made are rolled back the same way).
+"""
+from __future__ import annotations
+
+import argparse
+import codecs
+import datetime
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+try:  # zip compression needs zlib, which minimal Python builds may lack
+    import zlib  # noqa: F401
+    ZIP_COMPRESSION = zipfile.ZIP_DEFLATED
+except ImportError:  # pragma: no cover
+    ZIP_COMPRESSION = zipfile.ZIP_STORED
+
+BEGIN_MD = "<!-- claude-crew:begin (managed block; replaced on update, edit outside it) -->"
+END_MD = "<!-- claude-crew:end -->"
+BEGIN_GI = "# >>> claude-crew (managed) >>>"
+END_GI = "# <<< claude-crew (managed) <<<"
+MANIFEST = ".claude-crew.json"
+LOCK = ".claude-crew.lock"
+BACKUP_FORMAT = 2
+PLUGIN_PREFIX = "agent-crew:"  # the plugin's namespace; an install uses bare names
+CHECKSUM_FOLDERS = ("agents", "skills", "templates", "install", ".claude-plugin")  # SHA256SUMS covers these (scripts/release.py)
+PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the installer never changes text "
+                  "outside the claude-crew block. -->\n")
+MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
+AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
+AGENT_TEAMS_OFF = "Agent teams (experimental) off."
+CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}
+PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+SKILL_REF = re.compile(re.escape(PLUGIN_PREFIX) + r"([a-z0-9][a-z0-9-]*)")
+SKILLSET_ROW = re.compile(r"^\| .+ \| `" + re.escape(PLUGIN_PREFIX) + r"([a-z0-9][a-z0-9-]*)` \|$", re.M)
+ROUTING_ROW = re.compile(r"^\| ([a-z0-9-]+) \|")
+FQ_OLD = ("Always use the fully qualified names below; bare names can collide with "
+          "built-in or other plugins' skills.")
+FQ_NEW = "Use the skill names below exactly as written."
+ROUTING_OLD = f"Agent names are fully qualified as `{PLUGIN_PREFIX}<name>` when you delegate."
+ROUTING_NEW = ("Route only to agents that are installed (`.claude/agents/` in the project, "
+               "`~/.claude/agents/` globally). For a role that is not installed, do the work "
+               "in the main session or recommend installing its category.")
+
+# Machine-limit guidance, rendered into the CLAUDE.md "Machine limits" section and the subagent cap in settings.
+MAX_AGENTS_CEILING = 10  # more concurrent subagents than this rarely pays off, whatever the machine
+GB_PER_AGENT = 2         # RAM budget per concurrent subagent session
+OS_RESERVE_GB = 4        # RAM kept free for the operating system and the user's own applications
+GB_PER_HEAVY_JOB = 2     # assumption: one heavy local job (a build, a test suite, a container, a browser) peaks near 2 GB
+ASSUMED_RAM_GB = 8       # used, with a note, when total RAM cannot be read
+GIB = 1024 ** 3
+CGROUP_ROOT = Path("/sys/fs/cgroup")        # cgroup v2 mount (Linux, containers)
+PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+
+EXIT_OK, EXIT_USAGE, EXIT_DECISION, EXIT_INTEGRITY, EXIT_INVALID, EXIT_IO = 0, 2, 3, 4, 5, 6
+EXIT_INTERRUPTED = 130
+EXIT_CODES_HELP = ("exit codes: 0 done; 2 usage; 3 an existing setup needs --mode, or another run holds the lock; "
+                   "4 integrity failure in the source; 5 a file the installer must read is invalid; "
+                   "6 a file operation failed (the output says whether the changes were rolled back); "
+                   "130 interrupted (changes already made are rolled back)")
+
+
+class SetupError(Exception):
+    """An expected failure with its exit code; `extra` goes into the JSON error output."""
+
+    def __init__(self, message: str, code: int, **extra) -> None:
+        super().__init__(message)
+        self.code = code
+        self.extra = extra
+
+
+class ApplyError(Exception):
+    """A write failed or was interrupted after the backup was made; carries the outcome of the automatic rollback."""
+
+    def __init__(self, message: str, backup: Path, rolled_back: bool, rollback_error=None, code: int = EXIT_IO) -> None:
+        super().__init__(message)
+        self.backup = backup
+        self.rolled_back = rolled_back
+        self.rollback_error = rollback_error
+        self.code = code
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bytes(path: Path):
+    return path.read_bytes() if path.is_file() else None
+
+
+def decode(data: bytes, path: Path) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SetupError(f"{path} is not UTF-8 text; fix or move it, then rerun", EXIT_INVALID) from exc
+
+
+def get_as(mapping, key, kind, default=None):
+    """mapping[key] when `mapping` is a dict and the value has the expected type, else `default`."""
+    value = mapping.get(key) if isinstance(mapping, dict) else None
+    return value if isinstance(value, kind) else default
+
+
+def local_now() -> datetime.datetime:
+    """Now in the device's local time zone, with its UTC offset (standard library; works on Windows)."""
+    return datetime.datetime.now().astimezone()
+
+
+def local_stamp() -> str:
+    """Backup folder stamp such as 20261128-050800+0700: sortable, local, with the offset."""
+    return local_now().strftime("%Y%m%d-%H%M%S%z")
+
+
+def local_date() -> str:
+    return local_now().strftime("%Y-%m-%d")
+
+
+def local_iso() -> str:
+    """ISO 8601 with the local offset, such as 2026-11-28T05:08:00+07:00."""
+    return local_now().isoformat(timespec="seconds")
+
+
+def within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def safe_rel(rel) -> bool:
+    """True for a relative path that stays inside its base: not absolute, no drive, no '..'."""
+    if not isinstance(rel, str) or not rel or "\0" in rel:
+        return False
+    if rel.startswith(("/", "\\")) or PureWindowsPath(rel).drive or PurePosixPath(rel).is_absolute():
+        return False
+    return ".." not in re.split(r"[\\/]", rel)
+
+
+def dump_json(value) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+
+
+def canonical(value) -> str:
+    """A hashable, order-independent key for any JSON value."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def checksum_matches(data: bytes, digest: str) -> bool:
+    if sha256(data) == digest:
+        return True
+    # A text file checked out with CRLF endings (core.autocrlf) still matches its LF original.
+    return b"\0" not in data and b"\r\n" in data and sha256(data.replace(b"\r\n", b"\n")) == digest
+
+
+def checksum_files(root: Path) -> list:
+    """Every file SHA256SUMS must list: the CHECKSUM_FOLDERS, without __pycache__ folders or .pyc files."""
+    out = []
+    for top in CHECKSUM_FOLDERS:
+        for path in sorted((root / top).rglob("*")):
+            rel = path.relative_to(root)
+            if path.is_file() and "__pycache__" not in rel.parts and path.suffix != ".pyc":
+                out.append(rel.as_posix())
+    return out
+
+
+class TextFile:
+    """An existing target file's text plus its BOM and newline style, so it is written back the same way."""
+
+    def __init__(self, data: bytes, path: Path) -> None:
+        self.bom = data.startswith(codecs.BOM_UTF8)
+        self.text = decode(data[len(codecs.BOM_UTF8):] if self.bom else data, path)
+        crlf = self.text.count("\r\n")
+        self.newline = "\r\n" if crlf and crlf >= self.text.count("\n") - crlf else "\n"
+
+    def encode(self, text: str) -> bytes:
+        return (codecs.BOM_UTF8 if self.bom else b"") + text.encode("utf-8")
+
+
+def with_newline(text: str, newline: str) -> str:
+    """Convert LF text to the given newline style."""
+    return text if newline == "\n" else text.replace("\r\n", "\n").replace("\n", newline)
+
+
+# ---------------------------------------------------------------- file operations
+
+def default_file_mode() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def write_atomic(dest: Path, data: bytes, mode=None) -> None:
+    """Write through a unique temporary file in the same folder; keep the existing mode unless `mode` is given."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + dest.name + ".", suffix=".claude-crew.tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif dest.is_file():
+            shutil.copymode(str(dest), tmp)
+        else:
+            os.chmod(tmp, default_file_mode())
+        os.replace(tmp, str(dest))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_zip(path: Path, members) -> None:
+    """Create a new zip, never overwriting one, from (name, data, mode) members, stamped with local time."""
+    stamp = local_now().timetuple()[:6]
+    with zipfile.ZipFile(str(path), "x", compression=ZIP_COMPRESSION) as archive:
+        for name, data, mode in members:
+            info = zipfile.ZipInfo(name, date_time=stamp)
+            info.compress_type = ZIP_COMPRESSION
+            info.external_attr = ((stat.S_IFREG | (0o644 if mode is None else mode)) & 0xFFFF) << 16
+            archive.writestr(info, data)
+
+
+def prune_empty_dirs(start: Path, stops, base: Path) -> None:
+    """Remove empty folders from `start` upwards; stop at a folder in `stops`, at `base`, or at the first non-empty one."""
+    stops = set(stops)
+    folder = start
+    while folder not in stops and folder != base and within(folder, base):
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
+
+
+# ---------------------------------------------------------------- machine
+
+def meminfo_total(text: str):
+    match = re.search(r"^MemTotal:\s+(\d+)\s*kB", text, re.M)
+    return int(match.group(1)) * 1024 if match else None
+
+
+def ram_bytes():
+    """Total physical RAM in bytes, or None when it cannot be read."""
+    try:
+        if sys.platform.startswith("linux"):
+            return meminfo_total(Path("/proc/meminfo").read_text(encoding="ascii", errors="replace"))
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 universal_newlines=True, timeout=10, check=True).stdout
+            return int(out.strip())
+        if os.name == "nt":
+            import ctypes
+
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            status = MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys)
+    except (OSError, ValueError, AttributeError, ImportError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def available_cpus():
+    """CPUs this process may run on: the affinity mask where the OS has one, else the CPU count."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count()
+
+
+def cgroup_dirs(root: Path = None, proc: Path = None) -> list:
+    """This process's cgroup v2 folder and its parents up to the mount root; empty without cgroup v2."""
+    root = root or CGROUP_ROOT
+    proc = proc or PROC_SELF_CGROUP
+    if not (root / "cgroup.controllers").is_file():
+        return []
+    try:
+        lines = proc.read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    own = next((line[3:] for line in lines if line.startswith("0::")), "/").strip().strip("/")
+    leaf = root / own if own else root
+    if ".." in PurePosixPath(own).parts or not leaf.is_dir():
+        leaf = root
+    dirs = [leaf]
+    while dirs[-1] != root:
+        dirs.append(dirs[-1].parent)
+    return dirs
+
+
+def cgroup_fields(folder: Path, name: str) -> list:
+    try:
+        return (folder / name).read_text(encoding="ascii", errors="replace").split()
+    except OSError:
+        return []
+
+
+def cgroup_cpu_limit(dirs):
+    """Whole CPUs allowed by cgroup v2 cpu.max (quota / period, rounded down, at least 1); None when unlimited."""
+    limits = []
+    for folder in dirs:
+        fields = cgroup_fields(folder, "cpu.max")
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit() and int(fields[1]) > 0:
+            limits.append(max(1, int(fields[0]) // int(fields[1])))
+    return min(limits) if limits else None
+
+
+def cgroup_memory_limit(dirs):
+    """Bytes allowed by cgroup v2 memory.max; None when it is 'max' or absent."""
+    limits = []
+    for folder in dirs:
+        fields = cgroup_fields(folder, "memory.max")
+        if len(fields) == 1 and fields[0].isdigit():
+            limits.append(int(fields[0]))
+    return min(limits) if limits else None
+
+
+def measure_machine():
+    """(CPU cores, RAM in whole GB rounded down or None), within this process's CPU affinity and cgroup v2 limits."""
+    dirs = cgroup_dirs()
+    cores = available_cpus()
+    cpu_limit = cgroup_cpu_limit(dirs)
+    if cpu_limit:
+        cores = min(cores, cpu_limit) if cores else cpu_limit
+    ram = ram_bytes()
+    memory_limit = cgroup_memory_limit(dirs)
+    if memory_limit:
+        ram = min(ram, memory_limit) if ram else memory_limit
+    return cores, (ram // GIB if ram else None)
+
+
+def machine_caps(cores: int, ram_gb: int):
+    """Guidance caps that keep half the CPU and OS_RESERVE_GB of RAM free: (max agents, max heavy jobs)."""
+    max_agents = max(1, min(MAX_AGENTS_CEILING, cores, ram_gb // GB_PER_AGENT))
+    max_heavy_jobs = max(1, min(cores // 2, (ram_gb - OS_RESERVE_GB) // GB_PER_HEAVY_JOB))
+    return max_agents, max_heavy_jobs
+
+
+def cap_argument(value, flag: str):
+    """None (flag omitted), 'auto' (clear a saved override), or a positive integer."""
+    if value is None:
+        return None
+    if value.strip().lower() == "auto":
+        return "auto"
+    if not re.fullmatch(r"[0-9]+", value.strip()) or int(value) < 1:
+        raise SetupError(f"{flag} must be a positive integer or 'auto', got {value!r}", EXIT_USAGE)
+    return int(value)
+
+
+def saved_overrides(old: dict) -> dict:
+    return {k: v for k, v in get_as(old, "overrides", dict, {}).items()
+            if k in CAP_FLAGS and isinstance(v, int) and not isinstance(v, bool) and v >= 1}
+
+
+def resolve_machine(prev, max_agents=None, max_heavy_jobs=None):
+    """The machine record for this run, and notes about anything assumed or reused.
+
+    An override given on the command line is saved in the manifest and reused when the flag is omitted;
+    'auto' clears it back to the measured value.
+    """
+    notes = []
+    cores, ram_gb = measure_machine()
+    if not cores or cores < 1:
+        cores = 1
+        notes.append("The CPU count could not be read; assumed 1 core.")
+    if ram_gb is None:
+        ram_gb = ASSUMED_RAM_GB
+        notes.append(f"Total RAM could not be read; assumed {ASSUMED_RAM_GB} GB. "
+                     "Use --max-agents and --max-heavy-jobs to set the limits yourself.")
+    old = get_as(prev, "machine", dict, {})
+    overrides = saved_overrides(old)
+    for key, arg in (("max_agents", max_agents), ("max_heavy_jobs", max_heavy_jobs)):
+        if arg == "auto":
+            overrides.pop(key, None)
+        elif arg is not None:
+            overrides[key] = arg
+        elif key in overrides:
+            notes.append(f"Kept your saved {CAP_FLAGS[key]} {overrides[key]}; pass {CAP_FLAGS[key]} auto for the measured value.")
+    agents, heavy = machine_caps(cores, ram_gb)
+    machine = {"cores": cores, "ram_gb": ram_gb,
+               "max_agents": overrides.get("max_agents", agents), "max_heavy_jobs": overrides.get("max_heavy_jobs", heavy),
+               "measured_at": local_date(), "overrides": dict(sorted(overrides.items()))}
+    same = old.get("measured_at") and all(
+        old.get(key) == machine[key] for key in ("cores", "ram_gb", "max_agents", "max_heavy_jobs"))
+    if same:  # keep the date so an unchanged machine does not rewrite the block every day
+        machine["measured_at"] = old["measured_at"]
+    return machine, notes
+
+
+def machine_line(machine: dict) -> str:
+    line = (f"Machine: {machine['cores']} cores, {machine['ram_gb']} GB RAM → max {machine['max_agents']} agents, "
+            f"{machine['max_heavy_jobs']} heavy jobs")
+    if machine.get("overrides"):
+        names = {"max_agents": "agents", "max_heavy_jobs": "heavy jobs"}
+        line += " (set by you: " + ", ".join(names[k] for k in machine["overrides"]) + ")"
+    return line
+
+
+def render(text: str, values: dict, name: str) -> str:
+    """Fill {{NAME}} placeholders; an unknown one means the template and the installer do not match."""
+    unknown = sorted({name_ for name_ in PLACEHOLDER.findall(text) if name_ not in values})
+    if unknown:
+        raise SetupError(f"templates/{name} has unknown placeholders ({', '.join(unknown)}); "
+                         "use the installer from the same checkout", EXIT_INTEGRITY)
+    return PLACEHOLDER.sub(lambda m: values[m.group(1)], text)
+
+
+# ---------------------------------------------------------------- source
+
+class Source:
+    """A checkout of this repository: agents/, skills/, templates/, install/."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        for need in ("agents", "skills", "templates", "install/categories.json"):
+            if not (self.root / need).exists():
+                raise SetupError(f"source {self.root} has no {need}; point --source at the repository root", EXIT_USAGE)
+        try:
+            cat = json.loads(self.read_text(self.root / "install/categories.json"))
+            self.categories = cat["categories"]
+            self.always_skills = cat["always_skills"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SetupError(f"{self.root / 'install/categories.json'} is not a valid category list ({exc})", EXIT_INTEGRITY) from exc
+        self.agent_names = sorted(p.stem for p in (self.root / "agents").glob("*.md"))
+        self.skill_names = sorted(p.name for p in (self.root / "skills").iterdir() if (p / "SKILL.md").is_file())
+        try:
+            plugin = json.loads((self.root / ".claude-plugin/plugin.json").read_bytes().decode("utf-8-sig"))
+            self.version = plugin["version"]
+        except (OSError, KeyError, ValueError, TypeError):
+            self.version = "unknown"
+
+    def read_text(self, path: Path) -> str:
+        """A source text file as UTF-8 with LF endings; anything that is not UTF-8 means a damaged checkout."""
+        try:
+            text = path.read_bytes().decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise SetupError(f"source file {path} is not UTF-8 text; the checkout may be damaged", EXIT_INTEGRITY) from exc
+        return text.replace("\r\n", "\n")
+
+    def template(self, name: str) -> str:
+        return self.read_text(self.root / "templates" / name)
+
+    def verify_integrity(self) -> int:
+        """Check SHA256SUMS: every listed file matches, and every file it must cover is listed.
+
+        Returns the number of files checked (0 when SHA256SUMS is absent).
+        """
+        sums = self.root / "SHA256SUMS"
+        if not sums.is_file():
+            return 0
+        bad, listed = [], set()
+        for line in self.read_text(sums).splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                raise SetupError(f"{sums} has a malformed line: {line[:80]!r}", EXIT_INTEGRITY)
+            digest, rel = parts[0].lower(), parts[1].strip().lstrip("*")
+            listed.add(rel)
+            data = read_bytes(self.root / rel) if safe_rel(rel) else None
+            if data is None or not checksum_matches(data, digest):
+                bad.append(rel)
+        unlisted = [rel for rel in checksum_files(self.root) if rel not in listed]
+        problems = []
+        for label, items in (("integrity check failed for", bad), ("not listed in SHA256SUMS", unlisted)):
+            if items:
+                problems.append(f"{label}: " + ", ".join(items[:10]) + ("" if len(items) <= 10 else f" and {len(items) - 10} more"))
+        if problems:
+            raise SetupError("; ".join(problems), EXIT_INTEGRITY)
+        return len(listed)
+
+    def agents_for(self, category_ids) -> list:
+        index = {c["id"]: c for c in self.categories}
+        unknown = [c for c in category_ids if c not in index]
+        if unknown:
+            raise SetupError("unknown categories: " + ", ".join(unknown) +
+                             "; valid: " + ", ".join(index), EXIT_USAGE)
+        names = []
+        for cid in category_ids:
+            for agent in index[cid]["agents"]:
+                if agent not in names:
+                    names.append(agent)
+        missing = [a for a in names if a not in self.agent_names]
+        if missing:
+            raise SetupError("categories.json names agents with no file: " + ", ".join(missing), EXIT_INTEGRITY)
+        return names
+
+    def skill_refs(self, text: str) -> set:
+        """Skills a text names directly: `agent-crew:` references, backticked names, and ../name/ links."""
+        refs = set(SKILL_REF.findall(text))
+        refs |= set(re.findall(r"`([a-z0-9][a-z0-9-]*)`", text))
+        refs |= set(re.findall(r"\]\(\.\./([a-z0-9][a-z0-9-]*)/", text))
+        return {r for r in refs if r in self.skill_names}
+
+    def skillset(self, agent: str) -> set:
+        """The skills in an agent's Skillset table."""
+        text = self.read_text(self.root / "agents" / f"{agent}.md")
+        return {s for s in SKILLSET_ROW.findall(text) if s in self.skill_names}
+
+    # Complexity: O(B) time for B bytes of agent and table-skill files read, O(S) space for S skill names.
+    def skill_closure(self, agents) -> list:
+        """The agents' Skillset-table skills and the always-skills, plus the skills any of them reference
+        directly. One level only: references of references are not followed."""
+        always = {s for s in self.always_skills if s in self.skill_names}
+        table = set()
+        for agent in agents:
+            table |= self.skillset(agent)
+        chosen = table | always
+        for name in sorted(chosen):
+            for md in sorted((self.root / "skills" / name).rglob("*.md")):
+                chosen |= self.skill_refs(self.read_text(md))
+        return sorted(chosen)
+
+
+def transform(text: str, rel: str, installed_agents, all_agents) -> str:
+    """Adapt plugin text to a .claude install: bare names, routing limited to installed agents."""
+    text = text.replace(FQ_OLD, FQ_NEW).replace(ROUTING_OLD, ROUTING_NEW)
+    text = text.replace(PLUGIN_PREFIX, "")
+    if rel.endswith("skills/orchestration/routing.md"):
+        text = filter_routing(text, set(installed_agents), set(all_agents))
+    return text
+
+
+def row_agent(line: str):
+    """The agent name of a routing table row such as '| tech-lead | … |', else None."""
+    match = ROUTING_ROW.match(line)
+    return match.group(1) if match else None
+
+
+# Complexity: O(L) time and space for L lines of routing.md.
+def filter_routing(text: str, keep: set, known: set) -> str:
+    """Drop rows for agents that are not installed, and sections whose agent table is left empty."""
+    sections, current = [], []
+    for line in text.splitlines(keepends=True):
+        if line.startswith("## ") and current:
+            sections.append(current)
+            current = []
+        current.append(line)
+    sections.append(current)
+    out = []
+    for section in sections:
+        names = [row_agent(line) for line in section]
+        listed = [name for name in names if name in known]
+        if listed and not any(name in keep for name in listed):
+            continue
+        out.extend(line for line, name in zip(section, names) if name not in known or name in keep)
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- target
+
+class Layout:
+    def __init__(self, scope: str, target: Path, home: Path, config_env) -> None:
+        self.scope = scope
+        self.global_config = Path(config_env).expanduser().resolve() if config_env else (home / ".claude").resolve()
+        if scope == "project":
+            self.base = target.resolve()
+            self.config = self.base / ".claude"
+            self.claude_md = self.base / "CLAUDE.md"
+            self.claude_local = self.base / "CLAUDE.local.md"
+            self.settings_local = self.config / "settings.local.json"
+            self.gitignore = self.base / ".gitignore"
+            self.dirs = [self.base / ".cache", self.base / "trash"]
+            self.backup_root = self.base / "trash"
+        else:
+            self.config = self.global_config
+            self.base = self.config
+            self.claude_md = self.config / "CLAUDE.md"
+            self.claude_local = None
+            self.settings_local = None
+            self.gitignore = None
+            self.dirs = []
+            self.backup_root = self.config / "backups"
+        self.settings = self.config / "settings.json"
+        self.agents_dir = self.config / "agents"
+        self.skills_dir = self.config / "skills"
+        self.manifest = self.config / MANIFEST
+
+    def rel(self, path: Path) -> str:
+        return path.relative_to(self.base).as_posix()
+
+    def show(self, path: Path) -> str:
+        """A path relative to the base when it is inside it, absolute otherwise."""
+        try:
+            return self.rel(path)
+        except ValueError:
+            return str(path)
+
+    def unit_of(self, rel: str):
+        """'agent <name>' or 'skill <name>' for a catalog file, None for anything else."""
+        path = self.base / rel
+        for kind, root in (("agent", self.agents_dir), ("skill", self.skills_dir)):
+            try:
+                parts = path.relative_to(root).parts
+            except ValueError:
+                continue
+            if parts:
+                return f"{kind} {Path(parts[0]).stem if kind == 'agent' else parts[0]}"
+        return None
+
+    def has_existing_setup(self) -> bool:
+        def present(path: Path) -> bool:
+            return path.exists() or path.is_symlink()
+
+        def populated(folder: Path) -> bool:
+            return folder.is_dir() and any(p.name != LOCK for p in folder.iterdir())
+
+        if self.scope == "project":
+            return populated(self.config) or present(self.claude_md)
+        return (present(self.claude_md) or present(self.settings)
+                or populated(self.agents_dir) or populated(self.skills_dir))
+
+    def previous_manifest(self):
+        data = read_bytes(self.manifest)
+        if data is None:
+            return None
+        try:
+            prev = json.loads(TextFile(data, self.manifest).text)
+        except ValueError as exc:
+            raise SetupError(f"{self.manifest} is not valid JSON; move it aside and rerun", EXIT_INVALID) from exc
+        shapes = (("files", dict), ("blocks", dict), ("machine", dict), ("categories", list))
+        if not isinstance(prev, dict) or any(key in prev and not isinstance(prev[key], kind) for key, kind in shapes):
+            raise SetupError(f"{self.manifest} is not a claude-crew manifest; move it aside and rerun", EXIT_INVALID)
+        return prev
+
+
+class Target:
+    """A path the installer may write: its current bytes and, for a symlink, the file it points to."""
+
+    def __init__(self, lay: Layout, path: Path) -> None:
+        self.path = path
+        self.rel = lay.rel(path)
+        self.dest = path
+        self.link = None
+        if path.is_symlink():
+            raw = os.readlink(str(path))
+            try:
+                resolved = path.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise SetupError(f"{path} is a symlink that cannot be followed ({exc}); fix the link, then rerun", EXIT_INVALID) from exc
+            if not resolved.exists():
+                raise SetupError(f"{path} is a dangling symlink (to {raw}); fix or remove the link, then rerun", EXIT_INVALID)
+            self.dest = resolved
+            self.link = {"target": raw, "resolved": str(resolved)}
+        if self.dest.exists() and not self.dest.is_file():
+            raise SetupError(f"{path} is not a regular file; move it aside, then rerun", EXIT_INVALID)
+        self.data = read_bytes(self.dest)
+
+
+class Lock:
+    """An exclusive lock file in the configuration folder: one installer run at a time."""
+
+    def __init__(self, config: Path) -> None:
+        self.config = config
+        self.path = config / LOCK
+        self.held = False
+        self.created_config = False
+
+    def refusal(self) -> SetupError:
+        return SetupError(f"another claude-crew run holds the lock {self.path}; wait for it to finish. If no run is "
+                          "active, an earlier run was interrupted: move that file to trash and rerun.",
+                          EXIT_DECISION, lock=str(self.path))
+
+    def check(self) -> None:
+        """For a dry run: refuse while another run holds the lock, without creating anything."""
+        if self.path.exists() or self.path.is_symlink():
+            raise self.refusal()
+
+    def acquire(self) -> None:
+        if not self.config.is_dir():
+            self.config.mkdir(parents=True)
+            self.created_config = True
+        try:
+            fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            raise self.refusal() from None
+        self.held = True
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"pid": os.getpid(), "started": local_iso()}) + "\n")
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
+        if self.created_config:
+            try:
+                self.config.rmdir()  # only when this run created it and left it empty
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- planning
+
+class Action:
+    def __init__(self, kind: str, rel: str, data=None, note: str = "", dest=None, link=None, unit=None) -> None:
+        self.kind = kind  # create | update | unchanged | conflict | remove | mkdir
+        self.rel = rel
+        self.data = data
+        self.note = note
+        self.dest = dest  # the path written: the resolved file for a symlink
+        self.link = link
+        self.unit = unit
+
+    def as_dict(self) -> dict:
+        out = {"kind": self.kind, "path": self.rel, "note": self.note}
+        if self.unit:
+            out["unit"] = self.unit
+        return out
+
+
+def block(begin: str, body: str, end: str) -> str:
+    return f"{begin}\n{body.rstrip(chr(10))}\n{end}\n"
+
+
+def block_hash(text: str) -> str:
+    """Hash of a managed block from its begin marker through its end marker, ignoring CRLF versus LF."""
+    return sha256(text.replace("\r\n", "\n").rstrip("\n").encode("utf-8"))
+
+
+# Complexity: O(n·m) time for n characters and a marker of m characters, O(1) extra space.
+def find_block(text: str, begin: str, end: str, path: Path):
+    """The managed block's match (group 1 is the block), None without markers; unbalanced markers are an error."""
+    n_begin, n_end = text.count(begin), text.count(end)
+    if n_begin == 0 and n_end == 0:
+        return None
+    if n_begin != 1 or n_end != 1 or text.index(end) < text.index(begin):
+        raise SetupError(f"fix the claude-crew markers in {path}: expected one begin marker followed by one end "
+                         f"marker, found {n_begin} begin and {n_end} end; nothing was changed", EXIT_INVALID)
+    pattern = re.compile("(" + re.escape(begin) + "(?:(?!" + re.escape(begin) + ").)*?" + re.escape(end) + r")\r?\n?", re.S)
+    return pattern.search(text)
+
+
+def merge_settings(existing, template, prefer_existing: bool, conflicts: list, path=()):
+    if isinstance(existing, dict) and isinstance(template, dict):
+        out = dict(existing)
+        for key, value in template.items():
+            out[key] = merge_settings(existing[key], value, prefer_existing, conflicts, path + (key,)) if key in existing else value
+        return out
+    if isinstance(existing, list) and isinstance(template, list):
+        return existing + [item for item in template if item not in existing]
+    if existing == template:
+        return existing
+    conflicts.append(".".join(path))
+    return existing if prefer_existing else template
+
+
+# Complexity: O(n) time and space for n permission entries (set lookups by canonical JSON).
+def skip_allowed(merged: dict, existing: dict, skipped: list) -> dict:
+    """Combine mode: drop template deny and ask entries that the user's settings already allow."""
+    old = get_as(existing, "permissions", dict, {})
+    allow = {canonical(item) for item in get_as(old, "allow", list, [])}
+    perms = get_as(merged, "permissions", dict)
+    if not allow or perms is None:
+        return merged
+    perms = dict(perms)
+    for kind in ("deny", "ask"):
+        items = get_as(perms, kind, list)
+        if items is None:
+            continue
+        had = {canonical(item) for item in get_as(old, kind, list, [])}
+        keep = []
+        for item in items:
+            key = canonical(item)
+            if key in allow and key not in had:
+                skipped.append((kind, item))
+            else:
+                keep.append(item)
+        if keep or kind in old:
+            perms[kind] = keep
+        else:
+            del perms[kind]
+    return dict(merged, permissions=perms)
+
+
+class Planner:
+    def __init__(self, src: Source, lay: Layout, args, machine: dict, prev) -> None:
+        self.src, self.lay, self.args, self.machine = src, lay, args, machine
+        self.prev = prev or {}
+        self.actions = []
+        self.notes = []
+        self.blocks = {}  # rel -> hash of the managed block as written
+        self.owned = {}  # rel -> hash of a catalog file as written by this installer
+        self.selected_agents, self.selected_skills = [], []
+
+    def target(self, path: Path) -> Target:
+        return Target(self.lay, path)
+
+    def add(self, tgt: Target, desired: bytes, note: str = "", unit=None) -> None:
+        if tgt.data is None:
+            kind = "create"
+        elif tgt.data == desired:
+            kind = "unchanged"
+        else:
+            kind = "update"
+        self.actions.append(Action(kind, tgt.rel, None if kind == "unchanged" else desired, note, tgt.dest, tgt.link, unit))
+        if tgt.link and kind != "unchanged":
+            verb = "writes" if self.args.dry_run else "wrote"
+            self.notes.append(f"{verb} through symlink {tgt.rel} -> {self.lay.show(tgt.dest)}")
+
+    def merge_block(self, tgt: Target, tf: TextFile, begin: str, end: str, managed: str, at_top: bool):
+        """New text with the managed block added or refreshed; None when the user edited inside it and it is kept."""
+        text, nl = tf.text, tf.newline
+        new = with_newline(managed, nl)
+        new_hash = block_hash(managed)
+        match = find_block(text, begin, end, tgt.path)
+        if match is None:
+            self.blocks[tgt.rel] = new_hash
+            if at_top:
+                return new + (nl + text if text else "")
+            if text and not text.endswith("\n"):
+                text += nl
+            return text + (nl if text else "") + new
+        current_hash = block_hash(match.group(1))
+        recorded = get_as(get_as(self.prev, "blocks", dict, {}), tgt.rel, str)
+        if current_hash != new_hash and recorded and current_hash != recorded:
+            if self.args.on_conflict == "keep":
+                self.blocks[tgt.rel] = recorded  # stays a conflict until resolved
+                return None
+            self.notes.append(f"{tgt.rel}: replaced your edits inside the claude-crew block; the backup keeps them.")
+        self.blocks[tgt.rel] = new_hash
+        return text[:match.start()] + new + text[match.end():]
+
+    def add_with_block(self, tgt: Target, begin: str, end: str, managed: str, at_top: bool) -> None:
+        tf = TextFile(tgt.data, tgt.path)
+        text = self.merge_block(tgt, tf, begin, end, managed, at_top)
+        if text is None:
+            self.actions.append(Action("conflict", tgt.rel, note="edited inside the claude-crew block; kept",
+                                       dest=tgt.dest, link=tgt.link))
+            self.notes.append(f"{tgt.rel}: you edited inside the claude-crew block, so it was kept. Move your text "
+                              "outside the markers, or rerun with --on-conflict replace (the backup keeps your version).")
+        else:
+            self.add(tgt, tf.encode(text))
+
+    def add_block_file(self, path: Path, begin: str, end: str, managed: str, fresh: str, at_top: bool) -> None:
+        """A file holding a managed block: created as `fresh`, otherwise only the block is added or refreshed."""
+        tgt = self.target(path)
+        if tgt.data is None:
+            self.blocks[tgt.rel] = block_hash(managed)
+            self.add(tgt, fresh.encode("utf-8"))
+        else:
+            self.add_with_block(tgt, begin, end, managed, at_top)
+
+    def placeholder_values(self) -> dict:
+        m = self.machine
+        return {"MEASURED_AT": m["measured_at"], "CPU_CORES": str(m["cores"]), "RAM_GB": str(m["ram_gb"]),
+                "MAX_AGENTS": str(m["max_agents"]), "MAX_HEAVY_JOBS": str(m["max_heavy_jobs"])}
+
+    def previous_cap(self):
+        """The subagent cap this installer wrote on its previous run, as a string, or None."""
+        cap = get_as(get_as(self.prev, "machine", dict, {}), "max_agents", int)
+        return None if cap is None else str(cap)
+
+    def adopt_user_cap(self) -> None:
+        """Combine mode: a subagent cap the user set in settings.json wins; CLAUDE.md shows it and the manifest saves it."""
+        if self.args.max_agents not in (None, "auto"):
+            return  # an explicit --max-agents replaces the file's value (plan_settings)
+        tgt = self.target(self.lay.settings)
+        if tgt.data is None:
+            return
+        try:
+            settings = json.loads(TextFile(tgt.data, tgt.path).text)
+        except (ValueError, SetupError):
+            return  # plan_settings reports an unreadable file
+        raw = get_as(settings, "env", dict, {}).get(MAX_AGENTS_ENV)
+        value = str(raw) if isinstance(raw, (str, int)) and not isinstance(raw, bool) else None
+        if value is None or value in (str(self.machine["max_agents"]), self.previous_cap()):
+            return  # absent, already in agreement, or the installer's own earlier value
+        if not re.fullmatch(r"[1-9][0-9]*", value.strip()):
+            self.notes.append(f"{tgt.rel}: {MAX_AGENTS_ENV} is not a positive integer; it was kept, and CLAUDE.md "
+                              f"shows the measured limit {self.machine['max_agents']}.")
+            return
+        cap = int(value)
+        self.machine["max_agents"] = cap
+        self.machine["overrides"] = dict(sorted(dict(self.machine.get("overrides") or {}, max_agents=cap).items()))
+        self.notes.append(f"{tgt.rel}: kept your {MAX_AGENTS_ENV}={cap}; CLAUDE.md uses it and the manifest saves it "
+                          f"as --max-agents {cap} (pass --max-agents auto for the measured value).")
+
+    def plan(self, mode: str, profile: str, categories, agent_teams: bool) -> None:
+        if mode == "combine":
+            self.adopt_user_cap()
+        values = self.placeholder_values()
+        for folder in self.lay.dirs:
+            if not folder.is_dir():
+                self.actions.append(Action("mkdir", self.lay.rel(folder), dest=folder))
+        self.plan_claude_md(mode, values)
+        if self.lay.claude_local is not None:  # user state; only the managed block is added or refreshed
+            local_block = block(BEGIN_MD, self.src.template("CLAUDE.local.md"), END_MD)
+            self.add_block_file(self.lay.claude_local, BEGIN_MD, END_MD, local_block, local_block + PERSONAL_NOTES, at_top=False)
+        self.plan_settings_file(mode, values, agent_teams)
+        if self.lay.settings_local is not None:
+            tgt = self.target(self.lay.settings_local)
+            if tgt.data is None:
+                self.add(tgt, self.src.template("settings.local.json").encode("utf-8"))
+        if self.lay.gitignore is not None:
+            gi_block = block(BEGIN_GI, self.src.template("gitignore"), END_GI)
+            self.add_block_file(self.lay.gitignore, BEGIN_GI, END_GI, gi_block, gi_block, at_top=False)
+            if not (self.lay.base / ".git").exists():
+                self.notes.append("Not a git repository: the .gitignore entries take effect once git is initialised.")
+        self.plan_catalog(mode, profile, categories)
+
+    def plan_claude_md(self, mode: str, values: dict) -> None:
+        """CLAUDE.md: the managed block, then a section that belongs to the user."""
+        project = self.lay.scope == "project"
+        managed = block(BEGIN_MD, render(self.src.template("CLAUDE.md"), values, "CLAUDE.md"), END_MD)
+        fresh = managed + self.src.template("project-context.md" if project else "global-personal.md")
+        if mode != "replace":
+            self.add_block_file(self.lay.claude_md, BEGIN_MD, END_MD, managed, fresh, at_top=True)
+            return
+        tgt = self.target(self.lay.claude_md)
+        self.blocks[tgt.rel] = block_hash(managed)
+        if tgt.data is None:
+            self.add(tgt, fresh.encode("utf-8"))
+            return
+        tf = TextFile(tgt.data, tgt.path)
+        if tf.text.replace("\r\n", "\n") != fresh:
+            carry = "its project facts into 'Project context'" if project else "your personal rules into 'Personal rules'"
+            self.notes.append(f"{tgt.rel}: the previous file is in the backup; carry {carry}.")
+        self.add(tgt, tf.encode(with_newline(fresh, tf.newline)))
+
+    def plan_settings_file(self, mode: str, values: dict, agent_teams: bool) -> None:
+        """settings.json: placeholders are filled in the text, before parsing."""
+        try:
+            template = json.loads(render(self.src.template("settings.json"), values, "settings.json"))
+        except ValueError as exc:
+            raise SetupError(f"templates/settings.json is not valid JSON ({exc})", EXIT_INTEGRITY) from exc
+        if agent_teams:
+            template.setdefault("env", {})[AGENT_TEAMS_ENV] = "1"
+            self.notes.append("Agent teams (experimental) on: subagents Claude names launch as teammates.")
+        tgt = self.target(self.lay.settings)
+        if tgt.data is not None:
+            self.plan_settings(tgt, template, mode)
+            return
+        if self.args.no_agent_teams:
+            self.notes.append(AGENT_TEAMS_OFF)
+        self.add(tgt, dump_json(template).encode("utf-8"))
+
+    def plan_settings(self, tgt: Target, template: dict, mode: str) -> None:
+        tf = TextFile(tgt.data, tgt.path)
+        try:
+            existing = json.loads(tf.text)
+        except ValueError as exc:
+            raise SetupError(f"{tgt.path} is not valid JSON; fix it, then rerun (nothing was changed)", EXIT_INVALID) from exc
+        if not isinstance(existing, dict):
+            raise SetupError(f"{tgt.path} must hold a JSON object", EXIT_INVALID)
+        base = existing
+        # The installer's own earlier cap, or an explicit --max-agents, is not a user value to keep.
+        env = get_as(existing, "env", dict)
+        new_cap = get_as(get_as(template, "env", dict, {}), MAX_AGENTS_ENV, str)
+        explicit = self.args.max_agents not in (None, "auto")
+        if new_cap is not None and env is not None and MAX_AGENTS_ENV in env and (
+                explicit or str(env[MAX_AGENTS_ENV]) == self.previous_cap()):
+            base = dict(existing, env=dict(env))
+            base["env"][MAX_AGENTS_ENV] = new_cap
+        conflicts = []
+        merged = merge_settings(base, template, mode != "replace", conflicts)
+        skipped = []
+        if mode != "replace":
+            merged = skip_allowed(merged, existing, skipped)
+        if self.args.no_agent_teams:
+            merged = self.drop_agent_teams(tgt, merged)
+        if conflicts:
+            winner = "kept your" if mode != "replace" else "took the template's"
+            self.notes.append(f"{tgt.rel}: {winner} value for " + ", ".join(conflicts) + ".")
+        for kind, item in skipped:
+            self.notes.append(f"{tgt.rel}: skipped the template's {kind} entry {item} because your allow list has it.")
+        if merged == existing:
+            self.actions.append(Action("unchanged", tgt.rel))
+        else:
+            self.add(tgt, tf.encode(with_newline(dump_json(merged), tf.newline)))
+
+    def drop_agent_teams(self, tgt: Target, merged: dict) -> dict:
+        """--no-agent-teams: remove the env key, but only when it holds the value this installer writes."""
+        env = get_as(merged, "env", dict)
+        value = env.get(AGENT_TEAMS_ENV) if env is not None else None
+        if value is None:
+            self.notes.append(AGENT_TEAMS_OFF)
+            return merged
+        if value != "1":
+            self.notes.append(f"{tgt.rel}: agent teams are off in the manifest, but {AGENT_TEAMS_ENV} holds your own "
+                              "value, so it was kept; remove it by hand to turn agent teams off.")
+            return merged
+        self.notes.append(f"{tgt.rel}: agent teams (experimental) off; removed {AGENT_TEAMS_ENV}.")
+        out = dict(merged)
+        env = {k: v for k, v in env.items() if k != AGENT_TEAMS_ENV}
+        if env:
+            out["env"] = env
+        else:
+            del out["env"]
+        return out
+
+    # Complexity: O(B) time and space for B bytes of selected catalog files (each read, transformed, and hashed once).
+    def plan_catalog(self, mode: str, profile: str, categories) -> None:
+        prev_files = get_as(self.prev, "files", dict, {})
+        agents = self.src.agents_for(categories) if profile == "full" else []
+        skills = self.src.skill_closure(agents) if profile == "full" else []
+        self.selected_agents, self.selected_skills = agents, skills
+        units = self.catalog_units(agents, skills)
+        selected = self.plan_units(units, prev_files)
+        self.plan_leftovers(mode, profile, {name for name, _ in units}, selected, prev_files)
+
+    def catalog_units(self, agents, skills) -> list:
+        """(unit name, [(destination, desired bytes)]) for every selected agent and skill."""
+        src, lay = self.src, self.lay
+        units = []
+        for agent in agents:
+            text = transform(src.read_text(src.root / "agents" / f"{agent}.md"), f"agents/{agent}.md", agents, src.agent_names)
+            units.append((f"agent {agent}", [(lay.agents_dir / f"{agent}.md", text.encode("utf-8"))]))
+        for skill in skills:
+            files = []
+            for path in sorted((src.root / "skills" / skill).rglob("*")):
+                if not path.is_file():
+                    continue
+                if path.suffix == ".md":
+                    data = transform(src.read_text(path), path.relative_to(src.root).as_posix(), agents, src.agent_names).encode("utf-8")
+                else:
+                    data = path.read_bytes()
+                files.append((lay.skills_dir / path.relative_to(src.root / "skills"), data))
+            units.append((f"skill {skill}", files))
+        return units
+
+    def plan_units(self, units, prev_files: dict) -> set:
+        """Plan each unit as a whole; return every file of every selected unit, including units kept for a conflict."""
+        selected = set()
+        for unit, files in units:
+            targets = [(self.target(dest), desired) for dest, desired in files]
+            selected.update(t.rel for t, _ in targets)
+            conflicted = [t.rel for t, desired in targets
+                          if t.data is not None and t.data != desired and prev_files.get(t.rel) != sha256(t.data)]
+            if conflicted and self.args.on_conflict == "keep":
+                for t, _ in targets:
+                    if t.rel in conflicted:
+                        self.actions.append(Action("conflict", t.rel, note=f"{unit}: modified or custom file kept",
+                                                   dest=t.dest, unit=unit))
+                    elif t.data is not None and prev_files.get(t.rel) == sha256(t.data):
+                        self.owned[t.rel] = prev_files[t.rel]  # still the installer's, untouched
+                self.notes.append(f"{unit}: kept your version ({len(conflicted)} file(s)); rerun with --on-conflict replace to overwrite.")
+                continue
+            for t, desired in targets:
+                self.add(t, desired, "overwrote a modified or custom file" if t.rel in conflicted else "", unit)
+                self.owned[t.rel] = sha256(desired)
+        return selected
+
+    def plan_leftovers(self, mode: str, profile: str, unit_names: set, selected: set, prev_files: dict) -> None:
+        """Files this installer placed earlier that no selected unit includes any more."""
+        remaining = set()
+        for rel, digest in sorted(prev_files.items()):
+            if rel in selected or not safe_rel(rel):
+                continue
+            path = self.lay.base / rel
+            if path.is_symlink():
+                continue  # the installer never writes symlinks: not its file
+            cur = read_bytes(path)
+            if cur is None:
+                continue
+            unchanged = sha256(cur) == digest
+            unit = self.lay.unit_of(rel)
+            if mode == "replace" and unchanged:
+                self.actions.append(Action("remove", rel, note="no longer selected", dest=path, unit=unit))
+                continue
+            if unchanged:
+                self.owned[rel] = digest
+            if mode != "replace" and unit and unit not in unit_names:
+                remaining.add(unit)
+        if remaining:
+            n_agents = sum(1 for u in remaining if u.startswith("agent "))
+            n_skills = len(remaining) - n_agents
+            parts = [f"{n} {word}{'' if n == 1 else 's'}" for n, word in ((n_agents, "agent"), (n_skills, "skill")) if n]
+            if profile == "minimal":
+                tail = " from the previous full profile (profile minimal installs none) remain"
+            else:
+                tail = " from the previous install are no longer selected and remain"
+            self.notes.append(" and ".join(parts) + tail + "; use --mode replace to remove them.")
+
+    def plan_manifest(self, scope: str, profile: str, categories, agent_teams: bool) -> None:
+        manifest = {
+            "tool": "claude-crew",
+            "version": self.src.version,
+            "scope": scope,
+            "profile": profile,
+            "categories": categories,
+            "agent_teams": agent_teams,
+            "machine": self.machine,
+            "blocks": dict(sorted(self.blocks.items())),
+            "files": dict(sorted(self.owned.items())),
+        }
+        tgt = self.target(self.lay.manifest)
+        if tgt.data is not None and {k: v for k, v in self.prev.items() if k != "installed_at"} == manifest:
+            self.actions.append(Action("unchanged", tgt.rel))
+            return
+        manifest["installed_at"] = local_iso()
+        self.add(tgt, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+
+
+def unit_summary(actions) -> list:
+    counts = {}
+    for a in actions:
+        if a.unit and a.kind in ("remove", "conflict"):
+            counts[(a.kind, a.unit)] = counts.get((a.kind, a.unit), 0) + 1
+    return [{"kind": kind, "unit": unit, "files": n} for (kind, unit), n in sorted(counts.items())]
+
+
+# ---------------------------------------------------------------- apply and restore
+
+def backup_name(lay: Layout, stamp: str) -> str:
+    return f"{stamp}-claude-backup" if lay.scope == "project" else f"claude-crew-{stamp}"
+
+
+def make_backup(lay: Layout, changing, stamp: str, created_dirs) -> Path:
+    """Copy every file about to change into backup.zip and record what will be written, before any write."""
+    lay.backup_root.mkdir(parents=True, exist_ok=True)
+    name = backup_name(lay, stamp)
+    backup, suffix = lay.backup_root / name, 2
+    while True:
+        try:
+            backup.mkdir()
+            break
+        except FileExistsError:  # two runs within the same second
+            backup = lay.backup_root / f"{name}-{suffix}"
+            suffix += 1
+    entries, members = [], []
+    dirs = list(created_dirs)
+    for a in changing:
+        if a.kind == "mkdir":
+            dirs.append(a.rel)
+            continue
+        entry = {"path": a.rel, "action": a.kind, "written": sha256(a.data) if a.data is not None else None, "before": None}
+        if a.link:
+            entry["link"] = a.link
+        if a.kind in ("update", "remove"):
+            data = a.dest.read_bytes()
+            mode = stat.S_IMODE(a.dest.stat().st_mode)
+            entry["before"] = {"sha256": sha256(data), "mode": mode}
+            members.append((a.rel, data, mode))
+        elif a.kind == "create":
+            parent = a.dest.parent
+            while parent != lay.base and within(parent, lay.base) and not parent.exists():
+                dirs.append(lay.rel(parent))
+                parent = parent.parent
+        entries.append(entry)
+    write_zip(backup / "backup.zip", members)
+    record = {
+        "tool": "claude-crew", "format": BACKUP_FORMAT, "base": str(lay.base), "created": local_iso(),
+        "files": entries,
+        "created_dirs": sorted(set(dirs), key=lambda r: (len(PurePosixPath(r).parts), r)),
+        "restores": [],
+    }
+    write_atomic(backup / "MANIFEST.json", (json.dumps(record, indent=2) + "\n").encode("utf-8"))
+    return backup
+
+
+def rollback(backup: Path):
+    """Restore the backup after a failed or interrupted write: (rolled back, error or None)."""
+    try:
+        restore(backup)
+        return True, None
+    except BaseException as exc:  # noqa: BLE001 - a second Ctrl-C included: the report must still go out
+        return False, str(exc) or type(exc).__name__
+
+
+def apply_action(lay: Layout, a: Action) -> None:
+    if a.kind == "mkdir":
+        a.dest.mkdir(parents=True, exist_ok=True)
+    elif a.kind in ("create", "update"):
+        write_atomic(a.dest, a.data)
+    elif a.kind == "remove":
+        a.dest.unlink()
+        prune_empty_dirs(a.dest.parent, (lay.agents_dir, lay.skills_dir, lay.config, lay.base), lay.base)
+
+
+def apply(lay: Layout, actions, stamp: str, created_dirs=()):
+    changing = [a for a in actions if a.kind in ("create", "update", "remove", "mkdir")]
+    if not changing:
+        return None
+    try:
+        backup = make_backup(lay, changing, stamp, created_dirs)
+    except OSError as exc:
+        raise SetupError(f"could not write the backup ({exc}); nothing was changed", EXIT_IO) from exc
+    current = None
+    try:
+        for a in changing:
+            current = a
+            apply_action(lay, a)
+    except (OSError, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        rolled_back, rollback_error = rollback(backup)
+        where = current.rel if current else str(lay.base)
+        message = f"interrupted while writing {where}" if interrupted else f"could not write {where}: {exc}"
+        raise ApplyError(message, backup, rolled_back, rollback_error,
+                         EXIT_INTERRUPTED if interrupted else EXIT_IO) from exc
+    return backup
+
+
+def load_backup(backup: Path) -> dict:
+    path = backup / "MANIFEST.json"
+    if not path.is_file():
+        raise SetupError(f"{backup} has no MANIFEST.json; not a claude-crew backup", EXIT_USAGE)
+    try:
+        record = json.loads(path.read_bytes().decode("utf-8-sig"))
+    except ValueError as exc:
+        raise SetupError(f"{path} is not valid JSON; nothing was changed", EXIT_INVALID) from exc
+    if not isinstance(record, dict) or record.get("format") != BACKUP_FORMAT:
+        raise SetupError(f"{backup} is not a backup this installer can restore (format {BACKUP_FORMAT} expected); "
+                         "an older installer wrote it: copy its files back by hand. Nothing was changed.", EXIT_INVALID)
+    base, files, dirs = record.get("base"), record.get("files"), record.get("created_dirs", [])
+    if not isinstance(base, str) or not Path(base).is_absolute() or not isinstance(files, list) or not isinstance(dirs, list):
+        raise SetupError(f"{path} is damaged; nothing was changed", EXIT_INVALID)
+    bad = [str(e.get("path") if isinstance(e, dict) else e) for e in files
+           if not isinstance(e, dict) or not safe_rel(e.get("path")) or e.get("action") not in ("create", "update", "remove")]
+    bad += [str(d) for d in dirs if not safe_rel(d)]
+    if bad:
+        raise SetupError(f"{path} lists absolute, '..', or invalid paths ({', '.join(bad[:5])}); refusing to restore. "
+                         "Nothing was changed.", EXIT_INVALID)
+    return record
+
+
+def next_restore_number(backup: Path, record: dict) -> int:
+    used = [0]
+    for path in backup.iterdir():
+        match = re.fullmatch(r"(?:parked|pre-restore)-(\d+)\.zip", path.name)
+        if match:
+            used.append(int(match.group(1)))
+    used += [get_as(r, "n", int, 0) for r in get_as(record, "restores", list, [])]
+    return max(used) + 1
+
+
+def append_restore_log(backup: Path, entry: dict) -> None:
+    path = backup / "MANIFEST.json"
+    record = json.loads(path.read_bytes().decode("utf-8-sig"))
+    record.setdefault("restores", []).append(entry)
+    write_atomic(path, (json.dumps(record, indent=2) + "\n").encode("utf-8"))
+
+
+def points_to(path: Path, location: Path) -> bool:
+    try:
+        return path.resolve() == location
+    except (OSError, RuntimeError):
+        return False
+
+
+def keep_by_hand(result: dict, rel: str, why: str) -> None:
+    result["kept"].append(rel)
+    result["notes"].append(f"{rel}: {why}; restore it by hand from backup.zip.")
+
+
+def plan_created_restore(entry: dict, path: Path, result: dict):
+    """An installed file: park it while it is still as written; keep it when it changed since the install."""
+    rel = entry["path"]
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        result["kept"].append(rel)
+        return None
+    current = read_bytes(path)
+    if current is None:
+        result["unchanged"].append(rel)  # already gone
+        return None
+    if sha256(current) != entry.get("written"):
+        result["kept"].append(rel)
+        return None
+    return rel, path, current, stat.S_IMODE(path.stat().st_mode)
+
+
+def restore_location(entry: dict, path: Path, backup: Path, result: dict):
+    """Where a backed-up file's content goes: (location, symlink to recreate, unlink a symlink first), or None to keep it."""
+    rel = entry["path"]
+    link = get_as(entry, "link", dict)
+    if not link:
+        if path.is_symlink():
+            return path, None, True  # recorded as a regular file: replace the link, leave its target alone
+        if path.exists() and not path.is_file():
+            keep_by_hand(result, rel, "not a regular file any more")
+            return None
+        return path, None, False
+    location = Path(str(link.get("resolved", "")))
+    if path.is_symlink():
+        if points_to(path, location):
+            return location, None, False
+        keep_by_hand(result, rel, "the symlink points elsewhere than at install")
+        return None
+    if path.exists():
+        keep_by_hand(result, rel, "no longer a symlink")
+        return None
+    target = Path(str(link.get("target", "")))
+    if not location.is_absolute() or not points_to(target if target.is_absolute() else path.parent / target, location):
+        raise SetupError(f"{backup / 'MANIFEST.json'} has inconsistent symlink data for {rel}; nothing was changed", EXIT_INVALID)
+    return location, str(link["target"]), False
+
+
+def plan_backed_up_restore(entry: dict, path: Path, archive, backup: Path, result: dict):
+    """A backed-up file: the write that puts it back, saving the current version first if it changed since install."""
+    rel = entry["path"]
+    before = get_as(entry, "before", dict, {})
+    try:
+        data = archive.read(rel)
+    except KeyError:
+        raise SetupError(f"{backup / 'backup.zip'} has no copy of {rel}; nothing was changed", EXIT_INVALID) from None
+    if sha256(data) != before.get("sha256"):
+        raise SetupError(f"the copy of {rel} in {backup / 'backup.zip'} does not match its checksum; nothing was changed", EXIT_INTEGRITY)
+    mode = get_as(before, "mode", int)
+    where = restore_location(entry, path, backup, result)
+    if where is None:
+        return None
+    location, relink, unlink_first = where
+    current = read_bytes(location)
+    current_mode = stat.S_IMODE(location.stat().st_mode) if current is not None else None
+    if current == data and (mode is None or current_mode == mode) and relink is None and not unlink_first:
+        result["unchanged"].append(rel)
+        return None
+    save = current if current is not None and (unlink_first or sha256(current) != entry.get("written")) else None
+    return {"rel": rel, "path": path, "location": location, "data": data, "mode": mode, "save": save,
+            "save_mode": current_mode, "relink": relink, "unlink_first": unlink_first}
+
+
+def plan_restore(backup: Path, record: dict, result: dict):
+    """Decide every step before anything changes; a damaged backup stops the restore here."""
+    base = Path(record["base"])
+    parks, writes = [], []
+    archive = None
+    if any(e["action"] != "create" for e in record["files"]):
+        try:
+            archive = zipfile.ZipFile(str(backup / "backup.zip"))
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise SetupError(f"{backup / 'backup.zip'} cannot be read ({exc}); nothing was changed", EXIT_INVALID) from exc
+    try:
+        for entry in record["files"]:
+            path = base / entry["path"]
+            if entry["action"] == "create":
+                step = plan_created_restore(entry, path, result)
+                if step:
+                    parks.append(step)
+            else:
+                step = plan_backed_up_restore(entry, path, archive, backup, result)
+                if step:
+                    writes.append(step)
+    finally:
+        if archive is not None:
+            archive.close()
+    return parks, writes
+
+
+def execute_restore(backup: Path, n: int, parks, writes, result: dict) -> None:
+    """Save copies first, then park and restore; `result` records only what actually moved."""
+    saves = [w for w in writes if w["save"] is not None]
+    try:
+        if saves:
+            write_zip(backup / f"pre-restore-{n}.zip", [(w["rel"], w["save"], w["save_mode"]) for w in saves])
+            result["saved"] = [w["rel"] for w in saves]
+        if parks:
+            write_zip(backup / f"parked-{n}.zip", [(rel, data, mode) for rel, _, data, mode in parks])
+        for rel, path, _, _ in parks:
+            path.unlink()
+            result["parked"].append(rel)
+        for w in writes:
+            if w["unlink_first"]:
+                w["path"].unlink()
+            if w["relink"] is not None:
+                w["path"].parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(w["relink"], str(w["path"]))
+            write_atomic(w["location"], w["data"], mode=w["mode"])
+            result["restored"].append(w["rel"])
+    except (OSError, KeyboardInterrupt) as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        raise SetupError(f"the restore stopped ({'interrupted' if interrupted else exc}) after {len(result['restored'])} "
+                         f"restored and {len(result['parked'])} parked file(s); copies made before this restore are in "
+                         f"{backup}. Fix the cause and rerun the same restore command.",
+                         EXIT_INTERRUPTED if interrupted else EXIT_IO) from exc
+    finally:
+        log = {"n": n, "at": local_iso(), **{k: list(result[k]) for k in ("restored", "saved", "parked", "kept")}}
+        try:
+            append_restore_log(backup, log)
+        except (OSError, ValueError):
+            pass
+
+
+def remove_created_dirs(base: Path, record: dict) -> None:
+    for rel in sorted(record.get("created_dirs", []), key=lambda r: len(PurePosixPath(r).parts), reverse=True):
+        folder = base / rel
+        try:
+            if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+                folder.rmdir()
+        except OSError:
+            pass
+
+
+def restore(backup: Path, dry_run: bool = False) -> dict:
+    """Put a backup back without losing data.
+
+    A backed-up file changed since the install is saved into pre-restore-<n>.zip first; an installed file
+    still as written moves into parked-<n>.zip; an installed file changed since the install stays in place.
+    """
+    record = load_backup(backup)
+    result = {"backup": str(backup), "dry_run": dry_run, "restored": [], "saved": [], "parked": [], "kept": [],
+              "unchanged": [], "notes": [], "saved_in": None, "parked_in": None}
+    parks, writes = plan_restore(backup, record, result)
+    n = next_restore_number(backup, record)
+    saves = [w for w in writes if w["save"] is not None]
+    result["saved_in"] = str(backup / f"pre-restore-{n}.zip") if saves else None
+    result["parked_in"] = str(backup / f"parked-{n}.zip") if parks else None
+    if dry_run:
+        result["restored"] = [w["rel"] for w in writes]
+        result["saved"] = [w["rel"] for w in saves]
+        result["parked"] = [p[0] for p in parks]
+    else:
+        execute_restore(backup, n, parks, writes, result)
+        remove_created_dirs(Path(record["base"]), record)
+    result["counts"] = {k: len(result[k]) for k in ("restored", "saved", "parked", "kept", "unchanged")}
+    return result
+
+
+# (group, title in a dry run, title after a real restore); {saved_in} and {parked_in} are filled from the result.
+RESTORE_GROUPS = (
+    ("restored", "Will restore from the backup", "Restored from the backup"),
+    ("saved", "Will save your current version first, in {saved_in}", "Saved your current version first, in {saved_in}"),
+    ("parked", "Will park installed files, unchanged since install, in {parked_in}",
+     "Parked installed files, unchanged since install, in {parked_in}"),
+    ("kept", "Kept, changed after install", "Kept, changed after install"),
+    ("unchanged", "Already as before", "Already as before"),
+)
+
+
+def restore_lines(r: dict) -> list:
+    lines = [f"Restore from {r['backup']}" + ("  (dry run: nothing changed)" if r["dry_run"] else "")]
+    for key, dry_title, done_title in RESTORE_GROUPS:
+        if r[key]:
+            title = (dry_title if r["dry_run"] else done_title).format(saved_in=r["saved_in"], parked_in=r["parked_in"])
+            lines.append(f"{title} ({len(r[key])}):")
+            lines += [f"  {item}" for item in r[key]]
+    lines += [f"Note: {n}" for n in r["notes"]]
+    if not any(r[key] for key, _, _ in RESTORE_GROUPS):
+        lines.append("Nothing to restore.")
+    return lines
+
+
+# ---------------------------------------------------------------- CLI
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="install.py", description="Install the claude-crew working agreement and role agents for Claude Code.",
+                                epilog=EXIT_CODES_HELP)
+    p.add_argument("--source", type=Path, default=Path(__file__).resolve().parent.parent, help="repository root (default: this checkout)")
+    p.add_argument("--scope", choices=["project", "global"], help="project: <target>/.claude; global: ~/.claude")
+    p.add_argument("--target", type=Path, default=Path.cwd(), help="project root for --scope project (default: current directory)")
+    p.add_argument("--home", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--mode", choices=["auto", "fresh", "replace", "combine"], default="auto")
+    p.add_argument("--profile", choices=["minimal", "full"])
+    p.add_argument("--categories", default="", help="comma-separated category ids, or 'all' (profile full)")
+    p.add_argument("--agent-teams", action="store_true", default=None, help="enable experimental agent teams in settings.json (kept on later runs)")
+    p.add_argument("--no-agent-teams", action="store_true", help="turn agent teams off again (removes the setting the installer wrote)")
+    p.add_argument("--max-agents", metavar="N", help="cap on concurrent subagents; saved for later runs; 'auto' returns to the measured value")
+    p.add_argument("--max-heavy-jobs", metavar="N", help="cap on concurrent heavy local jobs; saved for later runs; 'auto' returns to the measured value")
+    p.add_argument("--on-conflict", choices=["keep", "replace"], default="keep", help="for agent or skill files, or managed blocks, you modified or wrote yourself")
+    p.add_argument("--dry-run", action="store_true", help="print the plan; change nothing (also with --restore)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--list-categories", action="store_true")
+    p.add_argument("--restore", type=Path, help="restore a backup folder printed by an earlier run")
+    return p.parse_args(argv)
+
+
+def emit(args, payload: dict, lines) -> None:
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print("\n".join(lines))
+
+
+def report_error(args, message: str, code: int, extra=None) -> None:
+    if args.json:
+        payload = {"error": message, "exit_code": code}
+        payload.update(extra or {})
+        print(json.dumps(payload))
+    else:
+        print(f"error: {message}", file=sys.stderr)
+
+
+def restore_command(backup: Path) -> str:
+    parts = (sys.executable or "python3", str(Path(__file__).resolve()), "--restore", str(backup))
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def report_apply_error(args, exc: ApplyError) -> None:
+    command = restore_command(exc.backup)
+    if args.json:
+        print(json.dumps({"error": str(exc), "exit_code": exc.code, "backup": str(exc.backup),
+                          "rolled_back": exc.rolled_back, "rollback_error": exc.rollback_error, "restore": command}, indent=2))
+        return
+    lines = [f"error: {exc}"]
+    if exc.rolled_back:
+        lines.append("Rolled back: every file this run changed is as it was before.")
+    else:
+        lines.append(f"Rollback failed: {exc.rollback_error}")
+    lines.append(f"Backup: {exc.backup}")
+    lines.append(("Restore: " if exc.rolled_back else "Restore manually: ") + command)
+    print("\n".join(lines), file=sys.stderr)
+
+
+def change_state(backup) -> str:
+    return "nothing was changed" if backup is None else f"the changes were applied; backup: {backup}"
+
+
+def check_project_target(lay: Layout, home: Path) -> None:
+    if not lay.base.is_dir():
+        raise SetupError(f"the target {lay.base} is not an existing folder", EXIT_USAGE)
+    if lay.base == home:
+        raise SetupError("the target is your home directory, where .claude is the global configuration; use --scope global or another --target", EXIT_USAGE)
+    if lay.config.resolve() == lay.global_config:
+        raise SetupError(f"{lay.config} is your global Claude Code configuration ({lay.global_config}); "
+                         "use --scope global, or point --target at a project", EXIT_USAGE)
+
+
+def resolve_choices(args, src: Source, prev, existing: bool):
+    """Mode, profile, categories, and agent teams for this run, from the flags and the previous manifest."""
+    prev = prev or {}
+    mode = args.mode
+    if mode == "auto":
+        mode = "fresh" if not existing else ("combine" if prev else "")
+        if not mode:
+            raise SetupError("an existing Claude setup was found; choose --mode replace (replace configuration, keep memory and personal files) or --mode combine (merge)", EXIT_DECISION)
+    elif mode == "fresh" and existing:
+        raise SetupError("an existing Claude setup was found; choose --mode replace or --mode combine", EXIT_DECISION)
+
+    profile = args.profile or get_as(prev, "profile", str)
+    if not profile:
+        raise SetupError("--profile minimal|full is required", EXIT_USAGE)
+    if args.categories:
+        categories = [c["id"] for c in src.categories] if args.categories == "all" else [c.strip() for c in args.categories.split(",") if c.strip()]
+    else:
+        categories = get_as(prev, "categories", list, []) if not args.profile or args.profile == prev.get("profile") else []
+    if profile == "full" and not categories:
+        raise SetupError("--categories is required with --profile full (ids from --list-categories, or 'all')", EXIT_USAGE)
+    if profile == "minimal" and args.categories:
+        raise SetupError("--categories applies only to --profile full", EXIT_USAGE)
+    if profile == "minimal":
+        categories = []
+    if args.agent_teams:
+        agent_teams = True
+    elif args.no_agent_teams:
+        agent_teams = False
+    else:
+        agent_teams = bool(prev.get("agent_teams", False))
+    return mode, profile, categories, agent_teams
+
+
+def previous_choices(prev):
+    """What the previous install chose, for the update question in SETUP.md; None without a manifest."""
+    if not prev:
+        return None
+    return {"profile": get_as(prev, "profile", str), "categories": get_as(prev, "categories", list, []),
+            "agent_teams": bool(prev.get("agent_teams", False))}
+
+
+def install_report(args, src: Source, lay: Layout, planner: Planner, run: dict, backup):
+    """(JSON payload, human lines) for an install or its dry run."""
+    counts = {}
+    for a in planner.actions:
+        counts[a.kind] = counts.get(a.kind, 0) + 1
+    units = unit_summary(planner.actions)
+    restore_cmd = restore_command(backup) if backup else None
+    categories = run["categories"]
+    payload = {
+        "version": src.version, "scope": args.scope, "mode": run["mode"], "profile": run["profile"],
+        "categories": categories, "agent_teams": run["agent_teams"], "previous": run["previous"],
+        "target": str(lay.base), "dry_run": args.dry_run,
+        "integrity_checked_files": run["checked"], "machine": run["machine"], "counts": counts,
+        "agents": planner.selected_agents, "skills": len(planner.selected_skills), "units": units,
+        "notes": planner.notes, "backup": str(backup) if backup else None, "restore": restore_cmd,
+        "actions": [a.as_dict() for a in planner.actions if a.kind != "unchanged"],
+    }
+    lines = [
+        f"claude-crew {src.version} · scope={args.scope} · mode={run['mode']} · profile={run['profile']}" + (f" · categories={','.join(categories)}" if categories else ""),
+        f"Target: {lay.base}" + ("  (dry run: nothing changed)" if args.dry_run else ""),
+        "Integrity: " + (f"{run['checked']} files verified" if run["checked"] else "no SHA256SUMS in source"),
+        machine_line(run["machine"]),
+    ]
+    if run["profile"] == "full":
+        lines.append(f"Agents: {len(planner.selected_agents)} · skills: {len(planner.selected_skills)}")
+    lines += [f"  {kind:<10} {counts.get(kind, 0):>4}" for kind in ("create", "update", "remove", "mkdir", "conflict", "unchanged")]
+    text_changes = [a for a in planner.actions if a.kind != "unchanged" and not a.unit]
+    if text_changes:
+        lines.append("Files:")
+        lines += [f"  {a.kind:<10} {a.rel}" + (f"  ({a.note})" if a.note else "") for a in text_changes]
+    if units:
+        lines.append("Agents and skills:")
+        lines += [f"  {u['kind']:<10} {u['unit']} ({u['files']} file{'' if u['files'] == 1 else 's'})" for u in units]
+    if planner.notes:
+        lines.append("Notes:")
+        lines += [f"  - {n}" for n in planner.notes]
+    if backup:
+        lines.append(f"Backup: {backup}")
+        lines.append(f"Restore: {restore_cmd}")
+    elif not args.dry_run:
+        lines.append("Nothing to change.")
+    return payload, lines
+
+
+def run_install(args, src: Source, state: dict) -> int:
+    """Plan and, unless --dry-run, apply. `state` lets main release the lock and report the backup."""
+    if not args.scope:
+        raise SetupError("--scope project|global is required", EXIT_USAGE)
+    if args.agent_teams and args.no_agent_teams:
+        raise SetupError("--agent-teams and --no-agent-teams exclude each other", EXIT_USAGE)
+    max_agents = cap_argument(args.max_agents, "--max-agents")
+    max_heavy_jobs = cap_argument(args.max_heavy_jobs, "--max-heavy-jobs")
+    checked = src.verify_integrity()
+    home = (args.home or Path.home()).resolve()
+    lay = Layout(args.scope, args.target, home, None if args.home else os.environ.get("CLAUDE_CONFIG_DIR"))
+    if args.scope == "project":
+        check_project_target(lay, home)
+    lock = state["lock"] = Lock(lay.config)
+    if args.dry_run:
+        lock.check()
+    else:
+        lock.acquire()
+    prev = lay.previous_manifest()
+    mode, profile, categories, agent_teams = resolve_choices(args, src, prev, lay.has_existing_setup())
+    machine, machine_notes = resolve_machine(prev, max_agents, max_heavy_jobs)
+
+    planner = Planner(src, lay, args, machine, prev)
+    planner.notes.extend(machine_notes)
+    planner.plan(mode, profile, categories, agent_teams)
+    planner.plan_manifest(args.scope, profile, categories, agent_teams)
+    if not args.dry_run:
+        created = [lay.rel(lay.config)] if lock.created_config and lay.config != lay.base else []
+        state["backup"] = apply(lay, planner.actions, local_stamp(), created)
+    run = {"mode": mode, "profile": profile, "categories": categories, "agent_teams": agent_teams,
+           "previous": previous_choices(prev), "machine": machine, "checked": checked}
+    payload, lines = install_report(args, src, lay, planner, run, state["backup"])
+    emit(args, payload, lines)
+    return EXIT_OK
+
+
+def list_categories(args, src: Source) -> int:
+    checked = src.verify_integrity()  # the listing comes from files that must pass the same check
+    cats = [{"id": c["id"], "title": c["title"], "agents": len(c["agents"]), "summary": c["summary"]} for c in src.categories]
+    emit(args, {"categories": cats, "integrity_checked_files": checked},
+         [f"{c['id']:<15} {c['agents']:>2}  {c['title']}: {c['summary']}" for c in cats])
+    return EXIT_OK
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    state = {"lock": None, "backup": None}
+    try:
+        if args.restore:
+            result = restore(args.restore.resolve(), dry_run=args.dry_run)
+            emit(args, result, restore_lines(result))
+            return EXIT_OK
+        src = Source(args.source)
+        if args.list_categories:
+            return list_categories(args, src)
+        return run_install(args, src, state)
+    except ApplyError as exc:
+        report_apply_error(args, exc)
+        return exc.code
+    except SetupError as exc:
+        report_error(args, str(exc), exc.code, exc.extra)
+        return exc.code
+    except KeyboardInterrupt:
+        report_error(args, f"interrupted ({change_state(state['backup'])})", EXIT_INTERRUPTED)
+        return EXIT_INTERRUPTED
+    except (OSError, UnicodeError) as exc:
+        code = EXIT_IO if isinstance(exc, OSError) else EXIT_INVALID
+        report_error(args, f"{exc} ({change_state(state['backup'])})", code)
+        return code
+    finally:
+        if state["lock"] is not None:
+            state["lock"].release()
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):  # a console without UTF-8 must not turn a report into a traceback
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
+    sys.exit(main())

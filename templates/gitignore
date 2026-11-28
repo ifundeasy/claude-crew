@@ -1,0 +1,11 @@
+.cache/
+trash/
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/agent-memory-local/
+.playwright-mcp/
+playwright-report/
+blob-report/
+test-results/
+playwright/.cache/
+playwright/.auth/

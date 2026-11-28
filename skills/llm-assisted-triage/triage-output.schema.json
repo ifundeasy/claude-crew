@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "triage-output.schema.json",
+  "title": "AI-assisted triage output (model part)",
+  "description": "Fields the model may return. Code checks alert_id against the alert, adds rule_id, rule_severity, final_severity, and the human disposition, and enforces the severity floor, evidence existence, and ATT&CK validity; this schema cannot express those cross-field rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "alert_id",
+    "summary",
+    "evidence",
+    "entities",
+    "attack_techniques",
+    "proposed_severity",
+    "injection_suspected",
+    "suggested_next_steps",
+    "disposition_suggestion",
+    "confidence"
+  ],
+  "properties": {
+    "alert_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "summary": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "evidence_ids"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+          "evidence_ids": { "$ref": "#/$defs/evidenceIds" }
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "origin", "excerpt"],
+        "properties": {
+          "id": { "$ref": "#/$defs/evidenceId" },
+          "origin": { "enum": ["alert", "tool"] },
+          "tool_call_id": { "type": "string", "maxLength": 64 },
+          "excerpt": { "type": "string", "maxLength": 300 }
+        }
+      }
+    },
+    "entities": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "id"],
+        "properties": {
+          "type": {
+            "enum": ["user", "host", "service", "cloud_principal", "ip_address", "domain", "url", "file_hash", "process"]
+          },
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "attack_techniques": {
+      "type": "array",
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^T[0-9]{4}(\\.[0-9]{3})?$" }
+    },
+    "proposed_severity": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "reason", "evidence_ids"],
+          "properties": {
+            "level": { "$ref": "#/$defs/severity" },
+            "reason": { "type": "string", "minLength": 1, "maxLength": 400 },
+            "evidence_ids": { "$ref": "#/$defs/evidenceIds" }
+          }
+        }
+      ]
+    },
+    "injection_suspected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "evidence_ids"],
+      "properties": {
+        "value": { "type": "boolean" },
+        "evidence_ids": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "$ref": "#/$defs/evidenceId" }
+        }
+      }
+    },
+    "suggested_next_steps": {
+      "type": "array",
+      "maxItems": 5,
+      "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "disposition_suggestion": {
+      "enum": ["needs_investigation", "likely_true_positive", "likely_benign", "insufficient_data"]
+    },
+    "confidence": {
+      "enum": ["low", "medium", "high"]
+    }
+  },
+  "$defs": {
+    "evidenceId": {
+      "type": "string",
+      "pattern": "^E[0-9]{1,4}$"
+    },
+    "evidenceIds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": { "$ref": "#/$defs/evidenceId" }
+    },
+    "severity": {
+      "enum": ["informational", "low", "medium", "high", "critical"]
+    }
+  }
+}

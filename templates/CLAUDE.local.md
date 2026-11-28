@@ -1,0 +1,1 @@
+- Response language: reply in the language the user writes in. This overrides the response-language rule in CLAUDE.md. Code, comments, documents, file names, and commit messages stay in English.
