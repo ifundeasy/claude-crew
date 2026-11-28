@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.2.0 |
+| Version | 0.2.1 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 176, including `operating-principles` (preloaded by every agent) and `orchestration` (the main-session playbook) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -17,7 +17,7 @@ If claude-crew helps you, star [the repository](https://github.com/ifundeasy/cla
 Ask Claude Code, in any session:
 
 ```text
-install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.0/SETUP.md
+install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.1/SETUP.md
 ```
 
 Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks you to confirm before running anything, asks two to four questions, shows a dry run, and applies the plan only after you agree. Requirements: `git`, Python 3.8 or later, and Claude Code 2.1.224 or later.
@@ -28,6 +28,7 @@ Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks yo
 | a. Global | Global, then bare minimum or full with categories | `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, and, for full, agents and skills in `~/.claude/agents/` and `~/.claude/skills/`. No local files, `.gitignore`, `.cache/`, or `trash/` |
 | b. Project, bare minimum | Project, then bare minimum | `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitignore` entries, `.cache/`, `trash/` |
 | b. Project, full | Project, then full, then categories | The bare minimum plus the agents of the chosen categories, the skills in their Skillset tables, and the skills those reference directly (for example 51 skills for `agent-platform`, 112 for `security`, 176 for all) |
+| b. Project, global already installed | Project, then bare minimum (`SETUP.md` recommends it when the global profile is full) | The project files of the bare minimum; agents and skills come from the global install. Choose full only for categories the global install lacks, or when teammates who clone the repository without a global install should get the agents |
 | Existing setup | Combine (recommended) or replace | Combine merges and keeps your values. Replace swaps the configuration and keeps agent memory, `CLAUDE.local.md`, `settings.local.json`, auto memory, and your own agents |
 | Update | Run the same prompt again | Detected from `.claude/.claude-crew.json`; `SETUP.md` shows the previous profile, categories, and agent-teams choice and offers to keep them; saved limits are reused; files you edited are kept unless you choose otherwise |
 
@@ -44,7 +45,14 @@ Categories (`python3 install/install.py --list-categories`):
 | `governance` | Governance, quality, and legal | 4 |
 | `agent-platform` | Agent platform | 1 |
 
-Agents in a project's `.claude/agents/` override global agents with the same name (Claude Code's own precedence: project, then user, then plugin).
+Same names resolve differently for agents and skills (Claude Code docs, checked 2026-11-28):
+
+| Kind | Wins | Loses |
+|---|---|---|
+| Agents | Project `.claude/agents/` | User `~/.claude/agents/`, then plugin |
+| Skills | User `~/.claude/skills/` | Project `.claude/skills/` |
+
+Plugin agents and skills are scoped (`agent-crew:`), so they never collide with bare names.
 
 ### What the installer guarantees
 - **Dry run first**: `--dry-run` prints every file it would create, update, or remove, and changes nothing.
@@ -493,7 +501,9 @@ At build time all 36 agents were probed: every one resolved to the expected mode
 - The main session's skill listing is limited to about 1% of the context window, shared with every other installed plugin. With many plugins, some `agent-crew` skills appear by name only (measured 2026-11-28 in this environment, with 175 skills then: 132 name-only). Agents are not affected, because their Skillset tables name each skill in full. To show more descriptions, raise `skillListingBudgetFraction` in settings, or turn off plugins you do not use.
 - `legal-compliance-counsel` and `grc-analyst` produce compliance analysis, not legal advice.
 - `SHA256SUMS` catches a corrupted or partial download, not a malicious one: it travels in the same repository. Pin the install URL to a tag or commit you trust.
-- Global installs get no `CLAUDE.local.md` or `settings.local.json` (Claude Code reads those only in projects), so global replies stay in English.
+- Global installs get no `CLAUDE.local.md` or `settings.local.json` (Claude Code reads those only in projects). To get replies in another language, add the rule to `## Personal rules` in `~/.claude/CLAUDE.md`, outside the markers.
+- With both a global and a project install, the working agreement loads twice: the project `CLAUDE.md` repeats the global block (about 6.8 KB, an estimated 1.7k tokens per session). The copies match, so nothing conflicts, and the project copy keeps the agreement in the repository for teammates without a global install.
+- Installed agents use bare names (`backend-engineer`, `tech-lead`), which other repositories may also use. Claude Code does not watch the `.claude/agents/` of folders added with `/add-dir`; after a global install or update in a running session, those agents can drop out until the session restarts, and the ones that share a name with a global agent then resolve to the global version (observed 2026-11-28). Restart running sessions after an install, start Claude from the root of a repository that has its own agents, or use the plugin, whose names are scoped.
 - Agent teams are experimental in Claude Code; with `--agent-teams`, every subagent Claude names starts as a teammate.
 
 ## License
@@ -503,4 +513,5 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.2.1 | 2026-11-28 | `SETUP.md` detects an existing global install and recommends the bare minimum for a project; it reminds the user to restart running sessions. README: install scenario for a project on top of a global install, agent and skill precedence, and three known limitations (duplicate working agreement, bare-name collisions with `/add-dir` agents, global reply language) |
 | 0.2.0 | 2026-11-28 | One-prompt install (`SETUP.md`, `install/`, `templates/`); working agreement; epic delivery and test rules; solve-before-asking escalation; Mermaid and currency formats; `code-review` renamed `code-change-review`; jurisdiction-neutral legal skills; skill descriptions ≤250 characters; `finops-analyst` (36 agents) and `finops-governance` (176 skills); machine limits measured at install; engineering-quality and image-pinning rules; installer hardened after an independent review; project renamed from koding-server to claude-crew, plugin name `agent-crew` |

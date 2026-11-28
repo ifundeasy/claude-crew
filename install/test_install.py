@@ -1902,6 +1902,22 @@ class SetupDoc(unittest.TestCase):
     def test_download_date_is_local(self):  # time rule
         self.assertIn("today's date in the device's local time zone", self.text)
 
+    def test_global_install_shapes_the_project_recommendation(self):  # 0.2.1
+        scope = self.text[self.text.index("## 2. Scope"):self.text.index("## 3. Download")]
+        self.assertIn("For Project, check whether a global install already exists", scope)
+        self.assertIn("~/.claude/.claude-crew.json", scope)
+        profile = self.text[self.text.index("## 5. Profile"):self.text.index("## 6. Preview")]
+        self.assertIn("When the scope is Project and the global install from step 2 has profile `full`, put **Bare minimum** first", profile)
+        self.assertIn("a global skill wins over a project skill of the same name", profile)
+        self.assertIn("to add categories the global install lacks (recommend only those)", profile)
+        self.assertIn("without a global install should get the agents (offer every category as usual)", profile)
+        self.assertNotIn("put **Bare minimum** first", self.text[:self.text.index("## 5. Profile")])
+
+    def test_report_asks_to_restart_running_sessions(self):  # 0.2.1
+        report = self.text[self.text.index("## 8. Report"):self.text.index("## Rollback")]
+        self.assertIn("to restart Claude Code sessions that are already running", report)
+        self.assertIn("/add-dir", report)
+
     def test_exit_6_and_the_lock_are_explained(self):  # M5, m1
         self.assertIn("Exit code 6", self.text)
         self.assertIn("exit code 130", self.text)

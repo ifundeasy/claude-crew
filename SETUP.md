@@ -29,6 +29,8 @@ Ask "Where should the setup go?":
 - **Project (Recommended)**: this project only. Writes `.claude/`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitignore`, `.cache/`, and `trash/` in the project root. The project root is `git rev-parse --show-toplevel`, or the current directory outside git.
 - **Global**: every project on this machine. Writes `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, and agents and skills; no local files. Project agents of the same name still override global ones.
 
+For Project, check whether a global install already exists: if `~/.claude/.claude-crew.json` is a file, read its profile and categories with `python3 -c "import json,os; m=json.load(open(os.path.expanduser('~/.claude/.claude-crew.json'), encoding='utf-8')); print(m.get('profile'), ','.join(m.get('categories') or []))"` and tell the user. Step 5 uses them.
+
 ## 3. Download and confirm
 For a local path, skip the download; `<folder>` below is that folder. If `git -C <folder> rev-parse --show-toplevel` fails, the folder is not a git repository: skip `rev-parse HEAD`, show the user the absolute folder path, and ask "Run the installer from this folder?" with the options **Run** and **Cancel**. For a local git repository, show the absolute folder path and the commit from `git -C <folder> rev-parse HEAD`, and ask the same question. On Cancel, stop.
 
@@ -68,6 +70,8 @@ In one AskUserQuestion call, ask:
    - **No (Recommended)**: subagents still message each other and the orchestrator. Flag: `--no-agent-teams`.
    - **Yes**: teammates share a task list. While it is on, every subagent Claude names starts as a teammate. Flag: `--agent-teams`.
 
+When the scope is Project and the global install from step 2 has profile `full`, put **Bare minimum** first and mark it Recommended instead. The global agents and skills already load in every project, and a global skill wins over a project skill of the same name, so project copies of those skills are never used. Full is still right in two cases: to add categories the global install lacks (recommend only those), or when teammates who clone the repository without a global install should get the agents (offer every category as usual).
+
 For Full, run `INSTALL --list-categories --json`. Recommend only the categories the project needs. Each category adds its agents, the skills they use, and the skills those reference directly (51 skills for `agent-platform`, 112 for `security`, 176 for all), and every installed skill takes room in the session's skill listing. Suggest `all` only when the user asks for it. Ask two multi-select questions in one call: categories 1–4 in the first, 5–8 in the second, with each category's title, agent count, and summary. Pass the chosen ids as `--categories id1,id2`, or `--categories all` if every category was chosen. Full needs at least one category: if the user picks none, say so and ask both questions again.
 
 ## 6. Preview
@@ -90,7 +94,8 @@ Tell the user, in their language:
 - scope, mode, profile, and categories;
 - the machine limits line and the file counts;
 - the backup folder and the restore command;
-- that a new Claude Code session in this folder (or any folder, for global) loads the new `CLAUDE.md` and agents.
+- that a new Claude Code session in this folder (or any folder, for global) loads the new `CLAUDE.md` and agents;
+- to restart Claude Code sessions that are already running: Claude Code does not watch the agents of folders added with `/add-dir`, and those agents can drop out after the agents change until the session restarts.
 
 ## Rollback
 Preview with `python3 <folder>/install/install.py --restore <backup folder> --dry-run`, then run it without `--dry-run`. A restore puts every backed-up file back. A file changed since the install is saved first into `pre-restore-<n>.zip` in the backup folder; installed files still as written move into `parked-<n>.zip`; installed files changed since the install (for example `settings.local.json` that Claude Code wrote to) stay in place. The output lists every file in each group.
