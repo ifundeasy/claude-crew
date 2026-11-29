@@ -356,6 +356,128 @@ class MoveTests(Base):
     def moved(self, session=None):
         return self.proj(self.dst) / f"{session or self.s1}.jsonl"
 
+    def test_map_sends_a_moved_subfolder_to_its_own_target_longest_prefix_first(self):
+        old, new = str(self.src), str(self.dst)
+        app = self.folder("apps/app")
+        self.add_job(self.src, self.s1)  # job cwd is <old>/sub
+        code, out, err = self.move(self.s1, extra=["--map", f"{old}/sub={app}", "--map", "/elsewhere/project=/x/p"])
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"map      {old}/sub -> {app}", out)
+        lines = self.read_lines(self.moved())
+        self.assertEqual(json.loads(lines[0])["cwd"], new)                        # the root goes to --to
+        attach = json.loads(lines[1])
+        self.assertEqual((attach["cwd"], attach["attachment"]["snapshot"]["workingDirectory"]), (str(app), str(app)))
+        self.assertEqual(json.loads(lines[6])["cwd"], old + "c")                  # sibling never touched
+        self.assertEqual(json.loads(lines[7])["cwd"], "/x/p")                     # a map outside the root works too
+        self.assertEqual(sorted(json.loads(lines[3])["snapshot"]["trackedFileBackups"]),
+                         sorted([new + "/a.py", "/other/x.py"]))
+        state = json.loads((self.config / "jobs" / self.s1[:8] / "state.json").read_text())
+        self.assertEqual(state["cwd"], str(app))
+        history = [json.loads(l) for l in (self.config / "history.jsonl").read_text().splitlines()]
+        self.assertEqual({h["project"] for h in history if h["sessionId"] == self.s1}, {new})
+
+    def test_a_background_session_gets_the_cd_note(self):
+        self.add_job(self.src, self.s1)
+        code, out, _ = self.move(self.s1)
+        self.assertEqual(code, 0)
+        self.assertIn(f"run /cd {self.dst} in it once", out)
+        plain = json.loads(self.move(self.s2, extra=["--json"])[1])
+        self.assertEqual(plain["notes"], [])
+
+    def test_map_round_trip_restores_the_original_paths(self):
+        old, new = str(self.src), str(self.dst)
+        wrong = self.folder("wrong")
+        self.assertEqual(self.move(self.s1)[0], 0)                                # plain move: <old>/sub -> <new>/sub
+        code, _, err = self.run_cli("move", self.s1, "--from", self.dst, "--to", self.src)
+        self.assertEqual(code, 0, err)                                            # moving back is the exact inverse
+        self.assertEqual(self.read_lines(self.proj(self.src) / f"{self.s1}.jsonl"), self.original)
+        code, _, err = self.move(self.s1, extra=["--map", f"{old}/sub={wrong}"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(self.read_lines(self.moved())[1])["cwd"], str(wrong))
+
+    def test_map_usage_errors_change_nothing(self):
+        old = str(self.src)
+        before = self.state()
+        for bad in ("nosep", "=/x", "/x=", f"{old}={self.dst}", "/a=/a", "/=/x"):
+            with self.subTest(bad=bad):
+                code, _, err = self.move(self.s1, extra=["--map", bad])
+                self.assertEqual(code, 2, err)
+        code, _, err = self.move(self.s1, extra=["--map", "/a=/b", "--map", "/a/=/c"])
+        self.assertEqual(code, 2)
+        self.assertIn("given twice", err)
+        self.assertEqual((self.state(), self.backups()), (before, []))
+
+    def test_map_expands_home_and_shows_in_json(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.work)}):
+            plan = json.loads(self.move(self.s1, extra=["--map", "~/a/b/sub=~/dst/s", "--dry-run", "--json"])[1])
+        self.assertEqual(plan["maps"], [[str(self.src) + "/sub", str(self.dst) + "/s"]])
+
+    def test_map_never_merges_two_backup_keys_into_one(self):
+        rules = sessions.TRANSCRIPT_RULES
+        obj = {"snapshot": {"trackedFileBackups": {"/p/app/a.py": 1, "/p/a.py": 2, "/p/b.py": 3}}}
+        self.assertTrue(sessions._apply_rules(obj, rules, sessions.path_mapper([("/p", "/n"), ("/p/app", "/n")])))
+        keys = obj["snapshot"]["trackedFileBackups"]
+        self.assertEqual(sorted(keys.values()), [1, 2, 3])                       # nothing lost
+        self.assertEqual(keys["/n/a.py"], 1)
+        self.assertEqual((keys["/p/a.py"], keys["/n/b.py"]), (2, 3))             # the colliding key stays as is
+
+    def test_a_map_on_a_parent_of_the_source_never_beats_the_root(self):
+        parent = str(self.src.parent)
+        replace = sessions.path_mapper([(str(self.src), "/n"), (parent, "/x")])
+        self.assertEqual(replace(str(self.src) + "/f"), "/n/f")
+        self.assertEqual(replace(parent + "/other"), "/x/other")
+
+    def test_map_reaches_non_ascii_paths_in_both_json_spellings(self):
+        weird = "/elsewhere/ünï"
+        path = self.proj(self.src) / f"{self.s1}.jsonl"
+        with open(path, "ab") as out:
+            out.write(jl({"type": "user", "cwd": weird}) + jl({"type": "user", "cwd": weird + "/x"}, ascii_only=True))
+        code, _, err = self.move(self.s1, extra=["--map", f"{weird}=/x/u"])
+        self.assertEqual(code, 0, err)
+        tail = [json.loads(l)["cwd"] for l in self.read_lines(self.moved())[-3:-1]]  # last item: after the final newline
+        self.assertEqual(tail, ["/x/u", "/x/u/x"])
+
+    def test_map_follows_a_symlinked_old_folder(self):
+        (self.src / "sub").mkdir()
+        link = self.work / "lnk"
+        link.symlink_to(self.src / "sub")
+        app = self.folder("apps/app")
+        code, _, err = self.move(self.s1, extra=["--map", f"{link}={app}"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(self.read_lines(self.moved())[1])["cwd"], str(app))
+
+    def test_map_more_usage_errors(self):
+        for bad in (f"{self.src}/=/x", " /x=/y", "/x= /y"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.move(self.s1, extra=["--map", bad])[0], 2)
+
+    def test_map_that_matches_nothing_or_points_nowhere_is_reported(self):
+        code, out, _ = self.move(self.s1, extra=["--map", "/nowhere=/x/missing", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("map      /nowhere -> /x/missing (matches nothing)", out)
+        self.assertIn("--map target /x/missing does not exist yet", out)
+        plan = json.loads(self.move(self.s1, extra=["--map", "/nowhere=/x/missing", "--dry-run", "--json"])[1])
+        self.assertEqual(plan["unused_maps"], ["/nowhere"])
+
+    def test_map_dry_run_matches_the_real_run_and_leaves_link_scan_path_to_the_project(self):
+        self.add_job(self.src, self.s1)
+        extra = ["--map", f"{self.src}/sub={self.folder('apps/app')}"]
+        plan = json.loads(self.move(self.s1, extra=extra + ["--dry-run", "--json"])[1])
+        real = json.loads(self.move(self.s1, extra=extra + ["--json"])[1])
+        self.assertEqual(plan["steps"], real["steps"])
+        self.assertEqual((plan["unused_maps"], real["unused_maps"]), ([], []))
+        state = json.loads((self.config / "jobs" / self.s1[:8] / "state.json").read_text())
+        self.assertEqual(state["linkScanPath"], str(self.proj(self.dst) / f"{self.s1}.jsonl"))
+
+    def test_path_mapper_prefers_the_longest_prefix_and_respects_boundaries(self):
+        replace = sessions.path_mapper([("/p", "/n"), ("/p/app", "/apps/app")])
+        self.assertEqual(replace("/p/app/x"), "/apps/app/x")
+        self.assertEqual(replace("/p/app"), "/apps/app")
+        self.assertEqual(replace("/p/apps"), "/n/apps")
+        self.assertEqual(replace("/p"), "/n")
+        self.assertIsNone(replace("/pq"))
+        self.assertIsNone(replace("/q/p"))
+
     def test_move_rewrites_exactly_the_path_fields(self):
         code, out, _ = self.move(self.s1)
         self.assertEqual(code, 0, out)

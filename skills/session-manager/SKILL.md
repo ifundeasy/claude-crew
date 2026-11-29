@@ -25,6 +25,7 @@ Use the first path that exists: `.claude/claude-crew/sessions.py` (project insta
 | List sessions of a folder | `python3 <cli> list --dir <folder>` (add `--json` to parse) |
 | Move chosen sessions | `python3 <cli> move <id> [<id> ...] --from <folder> --to <folder> [--dry-run]` |
 | Move all movable sessions | `python3 <cli> move --all --from <folder> --to <folder> [--dry-run]` |
+| Move when a subfolder moved elsewhere | add `--map <old subfolder>=<new folder>` per extra folder (longest prefix wins) |
 | Delete sessions | `python3 <cli> delete <id> [<id> ...] --from <folder> [--dry-run]` |
 | Undo from a backup | `python3 <cli> restore <backup.tar.gz> [--dry-run]` |
 
@@ -36,10 +37,11 @@ Exit codes: 0 ok, 2 usage, 3 refused (the session running the command, a live se
    - Missing source or target folder: ask for the path (options: folders the user named earlier in the conversation, plus "Other"). Never pick one yourself.
    - Missing session ids: run `list --dir <source>` and ask a multi-select question. Give up to 4 options per question, most recent first: label = id prefix and title; description = last activity and first prompt. "Other" lets the user type ids or ask for older sessions; with more than 4 sessions, ask again for the next 4 until the user is done.
 3. **Check the target** for a move: it must be an existing folder different from the source. If not, say so and ask again.
+   **Check where the session worked** (read-only): `grep -o '"cwd":"[^"]*"' <config>/projects/<encoded source>/<id>.jsonl | sort | uniq -c`. When the source is a parent folder (for example `~/Developer/personal`) and the work sits in a subfolder that moves too, add `--map <source>/<sub>=<its new folder>` for each such subfolder; otherwise its paths become `<target>/<sub>/...`.
 4. **Dry run.** Run the command with `--dry-run` and show the plan: sessions, live sessions to stop, files moved or trashed, how many lines are rewritten, skipped or refused sessions. If the exit code is not 0, report the message and stop.
 5. **Confirm.** Ask a yes/no question that names the action, the sessions, the folders, and any live session that will be stopped. Anything but an explicit yes ends the procedure with no change.
 6. **Apply.** Run the same command without `--dry-run`. On exit 5 the tool has already rolled back; report that and the error.
-7. **Report.** State what changed, then give the backup path and the restore command. For a move, add: open the target folder and resume there (`claude --resume`). For the session running the command, add: use `/cd <path>` in it.
+7. **Report.** State what changed, then give the backup path and the restore command. For a move, add: open the target folder and resume there (`claude --resume`). Relay every `Note:` line: a background session must get `/cd <target>` once after it is resumed, because Claude Code's daemon keeps its old folder. For the session running the command, add: use `/cd <path>` in it.
 8. **Re-run is safe.** Repeating a finished move or delete prints "already ..." and changes nothing.
 
 ## What the tool changes

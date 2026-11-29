@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.3.1 |
+| Version | 0.3.2 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -158,7 +158,7 @@ Claude Code stores sessions per project folder, so a session started in folder A
 ccrew sessions list    --dir <folder>            # or: python3 <config>/claude-crew/sessions.py ...
 ccrew sessions delete  <id>... --from <folder> --purge   # for good: no backup, no trash; only when you ask
 python3 <config>/claude-crew/sessions.py list    --dir <folder>
-python3 <config>/claude-crew/sessions.py move    <id>... | --all --from <folder> --to <folder> [--dry-run] [--json]
+python3 <config>/claude-crew/sessions.py move    <id>... | --all --from <folder> --to <folder> [--map OLD=NEW ...] [--dry-run] [--json]
 python3 <config>/claude-crew/sessions.py delete  <id>... --from <folder> [--dry-run] [--json]
 python3 <config>/claude-crew/sessions.py restore <backup.tar.gz> [--dry-run]
 ```
@@ -171,6 +171,10 @@ python3 <config>/claude-crew/sessions.py restore <backup.tar.gz> [--dry-run]
 | Project path in transcripts (`cwd`, `snapshot.workingDirectory`, `live_cwd`, `trackingPath`, `trackedFileBackups` keys) | rewritten, exact path prefix only (`/a/b` never touches `/a/bc`) | n/a |
 | `history.jsonl`, `jobs/<id>/state.json`, `memory/.pending-context-update` | rewritten in place | lines dropped, job state trashed |
 | `file-history`, `session-env`, `tasks`, `security` (keyed by id) | stay | moved to trash |
+
+When the session's folder is a parent of the folder that really moved (a session started in `~/p` that worked in `~/p/app`), or the session worked in several folders, add `--map OLD=NEW` for each extra folder. The longest matching prefix wins: `--from ~/p --to ~/n/app --map ~/p/app=~/n/app --map ~/p/tool=~/n/tool` sends `~/p/app/x` to `~/n/app/x`, `~/p/tool` to `~/n/tool`, and anything else under `~/p` to `~/n/app`. Without `--map`, paths under `~/p/app` would become `~/n/app/app/...`. A map whose OLD is a symlink also matches the resolved path. Two file-history keys that would end up the same keep the second one unchanged, so nothing is lost; for the same reason, after a `--map` move a plain move back is not an exact inverse. The dry run marks a map that matches nothing and a map target that does not exist yet. Relative paths stored in a transcript are not rewritten.
+
+A background session (one with `jobs/<id>/state.json`) is managed by Claude Code's daemon, which keeps its own folder for it: it can start the session again in the old folder and write that folder back into `state.json` (observed 2026-11-30). The tool prints a note for such a session; after you resume it, run `/cd <target>` in it once.
 
 Safety:
 - A live session (`sessions/<pid>.json` with a running pid) is stopped first: SIGTERM to its process, then its child processes and its background terminal host, SIGKILL after 5 s. `--dry-run` lists it as `stop` and stops nothing.
@@ -656,6 +660,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.2 | 2026-11-30 | `sessions move --map OLD=NEW` (repeatable, longest prefix wins) for a session whose folder is a parent of the folder that moved, or that worked in several folders; without it, paths under a moved subfolder became `<target>/<sub>/...` |
 | 0.3.1 | 2026-11-29 | `sessions move/delete/restore` stop a live session first (SIGTERM to its process, children, and background terminal host; SIGKILL after 5 s; only when the start time and pid namespace prove the process, re-checked before every signal; otherwise refused as before) instead of refusing it; only the session running the command is refused; the "CLIs found" line no longer lists local tools (sort, tree, uniq, service, ...) |
 | 0.3.0 | 2026-11-29 | Permission modes (strict default, ask, yolo) through one fail-closed PreToolUse hook, crew-guard, with a catalog of 60+ CLI groups, `ccrew mode --local/--global`, and three independent bypass reviews; agent cap 20 whatever the machine, plus a "spawn N" rule; permanent install command (`main/SETUP.md` resolves the newest release) and auto-update (auto, notify, off); `ccrew sessions` and the `session-manager` skill move or delete sessions between project folders, with backup, restore, and `--purge` |
 | 0.2.2 | 2026-11-28 | Work-item tree in the working agreement and `orchestration`: milestone, program, user story or epic, task, sub-task or bug sub-task, each with an owner, Ready, and Done, agreed in a two-round discussion between delivery-program-manager, product-manager, tech-lead, backend-engineer, and qa-engineer. Tests run once per story or epic; tasks run static checks and the build and get a review by another role; defect routing. Wording aligned in 5 agents and 12 skills |

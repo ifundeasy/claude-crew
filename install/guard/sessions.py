@@ -2,13 +2,16 @@
 """sessions: move Claude Code sessions between project folders, or delete them, with a backup and a restore.
 
     sessions.py list    --dir DIR [--json]
-    sessions.py move    ID [ID ...] | --all  --from DIR --to DIR [--dry-run] [--json]
+    sessions.py move    ID [ID ...] | --all  --from DIR --to DIR [--map OLD=NEW ...] [--dry-run] [--json]
     sessions.py delete  ID [ID ...]          --from DIR           [--dry-run] [--json]
     sessions.py restore BACKUP.tar.gz [--dry-run] [--json]
 
 Claude Code keeps sessions per project folder (<config>/projects/<encoded folder>/), so a session started in
 folder A is not listed when you resume in folder B. `move` relocates sessions and rewrites the project path
 inside them; `delete` moves every artifact of a session to <config>/trash/<stamp>/ (nothing is removed).
+`--map OLD=NEW` (repeatable) rewrites a further folder: for a session whose project folder is a parent of the
+folder that actually moved, or that worked in several folders. The longest matching prefix wins, so
+`--from ~/p --to ~/n --map ~/p/app=~/n` sends ~/p/app/x to ~/n/x and ~/p/notes to ~/n/notes.
 <config> is $CLAUDE_CONFIG_DIR or ~/.claude. A live session (<config>/sessions/<pid>.json with a running pid) is
 stopped first: SIGTERM to its process, its child processes, and its background pty host, then SIGKILL after
 STOP_GRACE_S seconds. A process is signalled only when its identity is proven: Linux /proc start time equal to the
@@ -47,7 +50,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -124,6 +127,58 @@ def rewrite_prefix(value: str, old: str, new: str) -> Optional[str]:
     if value.startswith(old + os.sep):
         return new + value[len(old):]
     return None
+
+
+PathPairs = List[Tuple[str, str]]
+
+
+def path_mapper(pairs: PathPairs, hits: Optional[Counter] = None) -> Callable[[str], Optional[str]]:
+    """Rewrite a path by the longest matching OLD prefix of `pairs`; None when no OLD matches. O(M) per value.
+    `hits` counts matches per OLD, to report a --map that matches nothing."""
+    ordered = sorted(pairs, key=lambda pair: len(pair[0]), reverse=True)
+
+    def replace(value: str) -> Optional[str]:
+        for old, new in ordered:
+            replaced = rewrite_prefix(value, old, new)
+            if replaced is not None:
+                if hits is not None:
+                    hits[old] += 1
+                return replaced
+        return None
+
+    return replace
+
+
+def parse_maps(raw: Iterable[str], source: str) -> PathPairs:
+    """--map OLD=NEW values as absolute (OLD, NEW) pairs; OLD must not contain '='."""
+    pairs: PathPairs = []
+    for item in raw:
+        old, sep, new = item.partition("=")
+        if not sep or not old.strip() or not new.strip():
+            raise SessionsError(f"--map needs OLD=NEW, got {item!r}", EXIT_USAGE)
+        if old != old.strip() or new != new.strip():
+            raise SessionsError(f"--map paths must not start or end with spaces: {item!r}", EXIT_USAGE)
+        old, new = (os.path.abspath(os.path.expanduser(p)).rstrip(os.sep) or os.sep for p in (old, new))
+        if os.sep in (old, new):
+            raise SessionsError("--map refuses the filesystem root", EXIT_USAGE)
+        if old == new:
+            raise SessionsError(f"--map maps {old} to itself", EXIT_USAGE)
+        if source in (old, os.path.realpath(old)):
+            raise SessionsError(f"--map {old} is the source folder; that one goes to --to", EXIT_USAGE)
+        if any(old == seen for seen, _ in pairs):
+            raise SessionsError(f"--map {old} given twice", EXIT_USAGE)
+        pairs.append((old, new))
+    return pairs
+
+
+def with_real_paths(pairs: PathPairs) -> PathPairs:
+    """Each pair plus its symlink-resolved OLD, since a transcript may hold either spelling."""
+    out: PathPairs = []
+    for old, new in pairs:
+        for variant in (old, os.path.realpath(old)):
+            if all(variant != seen for seen, _ in out):
+                out.append((variant, new))
+    return out
 
 
 def local_time(timestamp: float) -> str:
@@ -300,27 +355,31 @@ def _apply_rules(node: Any, rules: Dict[str, Any], fn: Callable[[str], Optional[
             renamed = {}
             for name, item in value.items():
                 replaced = fn(name)
+                if replaced is not None and (replaced in renamed or (replaced != name and replaced in value)):
+                    replaced = None  # two keys would become one (--map is not one-to-one): keep this key as is
                 changed = changed or replaced is not None
                 renamed[name if replaced is None else replaced] = item
             node[key] = renamed
     return changed
 
 
-def transcript_rewriter(old: str, new: str) -> JsonLines:
-    """Transformer that moves the project path `old` to `new` in the known path fields of a transcript line."""
-    needles = {old, json.dumps(old)[1:-1], json.dumps(old, ensure_ascii=False)[1:-1]}
-
-    def replace(value: str) -> Optional[str]:
-        return rewrite_prefix(value, old, new)
-
+def transcript_rewriter(pairs: PathPairs, hits: Optional[Counter] = None) -> JsonLines:
+    """Transformer that moves each OLD path of `pairs` to its NEW path in the known path fields of a transcript
+    line (longest OLD first)."""
+    needles = set()
+    for old, _ in pairs:
+        needles.update({old, json.dumps(old)[1:-1], json.dumps(old, ensure_ascii=False)[1:-1]})
+    replace = path_mapper(pairs, hits)
     return JsonLines(needles, lambda obj: _apply_rules(obj, TRANSCRIPT_RULES, replace))
 
 
-def history_mover(ids: Set[str], old: str, new: str) -> JsonLines:
+def history_mover(ids: Set[str], pairs: PathPairs, hits: Optional[Counter] = None) -> JsonLines:
+    replace = path_mapper(pairs, hits)
+
     def edit(obj: Any) -> bool:
         if not isinstance(obj, dict) or obj.get("sessionId") not in ids or not isinstance(obj.get("project"), str):
             return False
-        replaced = rewrite_prefix(obj["project"], old, new)
+        replaced = replace(obj["project"])
         if replaced is None:
             return False
         obj["project"] = replaced
@@ -353,15 +412,18 @@ def queue_dropper(ids: Set[str]) -> Transformer:
     return lambda raw: DROP if any(n in raw for n in needles) else None
 
 
-def job_state_editor(sid: str, old: str, new: str, old_proj: str, new_proj: str) -> Callable[[Any], bool]:
-    """Edit for jobs/<id[:8]>/state.json: `cwd` follows the folder, `linkScanPath` follows the project dir."""
+def job_state_editor(sid: str, pairs: PathPairs, old_proj: str, new_proj: str,
+                     hits: Optional[Counter] = None) -> Callable[[Any], bool]:
+    """Edit for jobs/<id[:8]>/state.json: `cwd` follows the folders, `linkScanPath` follows the project dir."""
+    by_key = {"cwd": path_mapper(pairs, hits), "linkScanPath": path_mapper([(old_proj, new_proj)])}
+
     def edit(obj: Any) -> bool:
         if not isinstance(obj, dict) or obj.get("sessionId") != sid:
             return False
         changed = False
-        for key, (src, dst) in (("cwd", (old, new)), ("linkScanPath", (old_proj, new_proj))):
+        for key, replace in by_key.items():
             value = obj.get(key)
-            replaced = rewrite_prefix(value, src, dst) if isinstance(value, str) else None
+            replaced = replace(value) if isinstance(value, str) else None
             if replaced is not None:
                 obj[key] = replaced
                 changed = True
@@ -727,6 +789,9 @@ class Plan:
     source: str = ""
     target: str = ""
     infos: Dict[str, SessionInfo] = field(default_factory=dict)
+    maps: PathPairs = field(default_factory=list)  # extra --map pairs of a move
+    notes: List[str] = field(default_factory=list)
+    map_hits: Counter = field(default_factory=Counter)  # matches per --map OLD (and its resolved spelling)
     stop: Dict[str, int] = field(default_factory=dict)  # live session -> pid, stopped before the change
 
 
@@ -808,16 +873,20 @@ def _split_busy(store: Store, ids: List[str], explicit: bool, plan: Plan) -> Lis
     return keep
 
 
-def plan_move(store: Store, ids: List[str], all_ids: bool, source: str, target: str) -> Plan:
+def plan_move(store: Store, ids: List[str], all_ids: bool, source: str, target: str,
+              maps: Iterable[str] = ()) -> Plan:
     old, src = store.locate(source)
     new, dst = store.locate(target)
+    given = parse_maps(maps, old)
+    extra = with_real_paths(given)
     if not os.path.isdir(new):
         raise SessionsError(f"target folder does not exist: {new}", EXIT_NOT_FOUND)
     if old == new or src == dst:
         raise SessionsError(f"source and target are the same project: {old} and {new}", EXIT_USAGE)
     in_src, in_dst = store.session_files(src), store.session_files(dst)
     wanted = sorted(in_src) if all_ids else _check_ids(ids)
-    plan = Plan("move", store.config, [], source=old, target=new)
+    plan = Plan("move", store.config, [], source=old, target=new, maps=given)
+    plan.notes.extend(f"--map target {to} does not exist yet" for _, to in given if not os.path.isdir(to))
 
     missing = [s for s in wanted if s not in in_src and s not in in_dst and not (dst / s).exists()]
     if missing:
@@ -832,14 +901,14 @@ def plan_move(store: Store, ids: List[str], all_ids: bool, source: str, target: 
     live = store.live_ids()
     for sid in todo:
         plan.infos[sid] = store.describe(src, sid, in_src[sid], live)
-        _plan_move_session(plan, store, sid, src, dst, old, new)
+        _plan_move_session(plan, store, sid, src, dst, [(old, new)] + extra)
     if todo:
-        _plan_move_shared(plan, store, set(todo), old, new)
+        _plan_move_shared(plan, store, set(todo), [(old, new)] + extra)
     return plan
 
 
-def _plan_move_session(plan: Plan, store: Store, sid: str, src: Path, dst: Path, old: str, new: str) -> None:
-    rewriter = transcript_rewriter(old, new)
+def _plan_move_session(plan: Plan, store: Store, sid: str, src: Path, dst: Path, pairs: PathPairs) -> None:
+    rewriter = transcript_rewriter(pairs, plan.map_hits)
     plan.steps.append(Step(MOVE, src / f"{sid}.jsonl", dst / f"{sid}.jsonl", backup=True))
     plan.steps.append(Step(REWRITE, dst / f"{sid}.jsonl", scan_path=src / f"{sid}.jsonl", edit=rewriter))
     if (src / sid).is_dir():
@@ -848,15 +917,17 @@ def _plan_move_session(plan: Plan, store: Store, sid: str, src: Path, dst: Path,
             plan.steps.append(Step(REWRITE, dst / sid / rel, scan_path=src / sid / rel, edit=rewriter))
     state = _job_state(store, sid)
     if state is not None:
-        editor = job_state_editor(sid, old, new, str(src), str(dst))
+        plan.notes.append(f"{sid} is a background session: Claude Code's daemon keeps its own folder for it and may "
+                          f"start it again in the old one; after resuming it, run /cd {plan.target} in it once")
+        editor = job_state_editor(sid, pairs, str(src), str(dst), plan.map_hits)
         _add_independent_rewrite(plan, state, editor, json_file=True)
 
 
-def _plan_move_shared(plan: Plan, store: Store, ids: Set[str], old: str, new: str) -> None:
-    _add_independent_rewrite(plan, store.config / "history.jsonl", history_mover(ids, old, new))
-    pairs = {str(s.path): str(s.dest) for s in plan.steps if s.kind == MOVE and s.path.suffix == ".jsonl"}
+def _plan_move_shared(plan: Plan, store: Store, ids: Set[str], pairs: PathPairs) -> None:
+    _add_independent_rewrite(plan, store.config / "history.jsonl", history_mover(ids, pairs, plan.map_hits))
+    moved = {str(s.path): str(s.dest) for s in plan.steps if s.kind == MOVE and s.path.suffix == ".jsonl"}
     for queue in _queue_files(store):
-        _add_independent_rewrite(plan, queue, queue_mover(pairs))
+        _add_independent_rewrite(plan, queue, queue_mover(moved))
 
 
 def plan_delete(store: Store, ids: List[str], source: str) -> Plan:
@@ -1088,12 +1159,20 @@ def _step_text(config: Path, step: Step) -> str:
     return f"  rewrite  {_rel(config, step.path)}: {what}"
 
 
+def unused_maps(plan: Plan) -> List[str]:
+    """--map OLD values that matched no path (in either spelling); known once the rewrites were previewed or run."""
+    if not plan.ids:
+        return []
+    return [old for old, _ in plan.maps if not (plan.map_hits[old] or plan.map_hits[os.path.realpath(old)])]
+
+
 def report(plan: Plan, dry_run: bool, as_json: bool, backup: Optional[Path], trash: Optional[Path]) -> None:
     config = plan.config
     if as_json:
         print(json.dumps({
             "op": plan.op, "dry_run": dry_run, "from": plan.source, "to": plan.target or None,
             "sessions": plan.ids, "already_done": plan.noop, "skipped": plan.skipped, "stop": plan.stop,
+            "maps": [list(pair) for pair in plan.maps], "unused_maps": unused_maps(plan), "notes": plan.notes,
             "steps": [_step_dict(config, s) for s in plan.steps],
             "backup": str(backup) if backup else None,
             "restore_command": _restore_command(backup) if backup else None,
@@ -1111,6 +1190,9 @@ def report(plan: Plan, dry_run: bool, as_json: bool, backup: Optional[Path], tra
         print(f"  skipped  {sid}: {why}")
     for sid, pid in plan.stop.items():
         print(f"  {'stop   ' if dry_run else 'stopped'}  {sid}: live session (pid {pid})")
+    unused = unused_maps(plan)
+    for old, new in plan.maps:
+        print(f"  map      {old} -> {new}" + (" (matches nothing)" if old in unused else ""))
     for step in plan.steps:
         print(_step_text(config, step))
     if dry_run:
@@ -1119,6 +1201,8 @@ def report(plan: Plan, dry_run: bool, as_json: bool, backup: Optional[Path], tra
         print(f"Backup:  {backup}\nRestore: {_restore_command(backup)}")
         if trash:
             print(f"Trash:   {trash}")
+    for note in plan.notes:
+        print(f"Note:    {note}")
     if not plan.ids:
         print("Nothing to do.")
 
@@ -1188,7 +1272,7 @@ def plan_and_stop(build: Callable[[Store], Plan], dry_run: bool) -> Plan:
 def cmd_move(ns: argparse.Namespace) -> int:
     if bool(ns.ids) == bool(ns.all):
         raise SessionsError("give session ids or --all, not both and not neither", EXIT_USAGE)
-    plan = plan_and_stop(lambda store: plan_move(store, ns.ids, ns.all, ns.source, ns.target), ns.dry_run)
+    plan = plan_and_stop(lambda store: plan_move(store, ns.ids, ns.all, ns.source, ns.target, ns.maps), ns.dry_run)
     return run_plan(plan, ns.dry_run, ns.json)
 
 
@@ -1268,6 +1352,9 @@ def _move_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="every session of the source folder except the one running this command")
     p.add_argument("--from", dest="source", required=True, help="source project folder")
     p.add_argument("--to", dest="target", required=True, help="target project folder (must exist)")
+    p.add_argument("--map", dest="maps", action="append", default=[], metavar="OLD=NEW",
+                   help="also rewrite paths under OLD to NEW (repeatable; longest OLD wins); for a subfolder that "
+                        "moved elsewhere than --to, e.g. --from ~/p --to ~/n --map ~/p/app=~/n")
     _flags(p)
     return p
 
