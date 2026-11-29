@@ -4,12 +4,12 @@
 
 | | |
 |---|---|
-| Version | 0.2.2 |
+| Version | 0.3.0 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
-| Skills | 176, including `operating-principles` (preloaded by every agent) and `orchestration` (the main-session playbook) |
+| Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
 | Language | English in every file; replies in English, or in the user's language through `CLAUDE.local.md` |
-| Status | Built and verified 2026-11-28 |
+| Status | Built and verified 2026-11-29 |
 
 If claude-crew helps you, star [the repository](https://github.com/ifundeasy/claude-crew) so others can find it, and fork it to build your own crew.
 
@@ -17,10 +17,24 @@ If claude-crew helps you, star [the repository](https://github.com/ifundeasy/cla
 Ask Claude Code, in any session:
 
 ```text
-install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.2.2/SETUP.md
+install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/main/SETUP.md
 ```
 
-Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks you to confirm before running anything, asks two to four questions, shows a dry run, and applies the plan only after you agree. Requirements: `git`, Python 3.8 or later, and Claude Code 2.1.224 or later.
+This command never changes: `main` always means "the newest release". `SETUP.md`:
+1. finds the newest release tag (`vMAJOR.MINOR.PATCH`);
+2. shows the repository and commit, and asks you to confirm before running anything;
+3. asks up to four questions, including how claude-crew should update itself (see [Updates](#updates));
+4. shows a dry run, and applies the plan only after you agree.
+
+Unreleased commits on `main` are never installed.
+
+To pin a version, put a release tag or a commit SHA in the URL instead of `main`. Auto-update never moves a pin:
+
+```text
+install claude setup from https://raw.githubusercontent.com/ifundeasy/claude-crew/v0.3.0/SETUP.md
+```
+
+Requirements: `git` 2.18 or later, Python 3.8 or later (`python3` on PATH, for the permission guard and the updater), and Claude Code 2.1.295 or later.
 
 ### Scenarios
 | Scenario | You choose | Result |
@@ -30,7 +44,7 @@ Claude reads [`SETUP.md`](SETUP.md), shows the repository and commit and asks yo
 | b. Project, full | Project, then full, then categories | The bare minimum plus the agents of the chosen categories, the skills in their Skillset tables, and the skills those reference directly (for example 51 skills for `agent-platform`, 112 for `security`, 176 for all) |
 | b. Project, global already installed | Project, then bare minimum (`SETUP.md` recommends it when the global profile is full) | The project files of the bare minimum; agents and skills come from the global install. Choose full only for categories the global install lacks, or when teammates who clone the repository without a global install should get the agents |
 | Existing setup | Combine (recommended) or replace | Combine merges and keeps your values. Replace swaps the configuration and keeps agent memory, `CLAUDE.local.md`, `settings.local.json`, auto memory, and your own agents |
-| Update | Run the same prompt again | Detected from `.claude/.claude-crew.json`; `SETUP.md` shows the previous profile, categories, and agent-teams choice and offers to keep them; saved limits are reused; files you edited are kept unless you choose otherwise |
+| Update | Automatic by default (see Updates), or run the same prompt again; it installs the newest release | Detected from `.claude/.claude-crew.json`; `SETUP.md` shows the previous profile, categories, and agent-teams choice and offers to keep them; saved limits are reused; files you edited are kept unless you choose otherwise |
 
 Categories (`python3 install/install.py --list-categories`):
 
@@ -67,7 +81,7 @@ Plugin agents and skills are scoped (`agent-crew:`), so they never collide with 
 - **One run at a time**: a lock file `<.claude>/.claude-crew.lock` stops a second run (exit code 3).
 - **Symlinks kept**: a linked `CLAUDE.md` or `settings.json` is updated through the link; a dangling link stops the run.
 - **Line endings and BOM kept**: CRLF files stay CRLF; a BOM stays.
-- **Machine limits**: the installer measures CPU cores and RAM, within the process's CPU affinity and cgroup v2 limits so a container's quota counts, and writes the caps into `CLAUDE.md` and `env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (guidance: subagents = max(1, min(10, cores, RAM GB ÷ 2)); heavy jobs = max(1, min(cores ÷ 2, (RAM GB − 4) ÷ 2)), leaving half the CPU and 4 GB of RAM to the user). Heavy jobs assume about 2 GB each. Override with `--max-agents N` and `--max-heavy-jobs N`. In combine mode, a `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` you already set wins: `CLAUDE.md` shows it and the manifest saves it as your override.
+- **Machine limits**: the installer measures CPU cores and RAM, within the process's CPU affinity and cgroup v2 limits so a container's quota counts, and writes the caps into `CLAUDE.md` and `env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (subagents = 20, Claude Code's own default, whatever the machine: subagents run inside Claude Code and cost tokens, not local CPU or RAM; heavy jobs = max(1, min(cores ÷ 2, (RAM GB − 4) ÷ 2)), leaving half the CPU and 4 GB of RAM to the user). Heavy jobs assume about 2 GB each. When you ask for N agents, the working agreement spawns all N, in waves above the cap. Override with `--max-agents N` and `--max-heavy-jobs N`. In combine mode, a `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` you already set wins: `CLAUDE.md` shows it and the manifest saves it as your override.
 - **Integrity**: files are checked against `SHA256SUMS` before anything is planned, and every file under `agents/`, `skills/`, `templates/`, `install/`, and `.claude-plugin/` must be listed there (`__pycache__` and `.pyc` excepted).
 
 ### Manual use
@@ -82,7 +96,9 @@ Flags:
 - `--mode auto|fresh|replace|combine` (default `auto`).
 - `--on-conflict keep|replace`, for agent or skill files, or managed blocks, that you changed.
 - `--agent-teams` / `--no-agent-teams`, remembered on later runs.
-- `--max-agents N|auto` and `--max-heavy-jobs N|auto`, which override the measured limits; overrides are remembered and `auto` clears them.
+- `--auto-update auto|notify|off`, how claude-crew updates itself; omit it to keep the current policy (off when none was chosen).
+- `--permissions strict|ask|yolo`, the permission mode crew-guard enforces; omit it to keep the current mode (none at all means strict).
+- `--max-agents N|auto` and `--max-heavy-jobs N|auto`, which override the default agent cap (20) and the measured heavy-job limit; overrides are remembered and `auto` clears them.
 - `--dry-run`, also with `--restore`.
 - `--json`.
 
@@ -101,6 +117,121 @@ claude --plugin-dir /path/to/claude-crew        # load the plugin for one sessio
 claude plugin validate /path/to/claude-crew     # manifest and component validation
 ```
 As a plugin, agents and skills are scoped: `@agent-agent-crew:tech-lead`, `/agent-crew:risk-assessment`. The installer instead copies them under their bare names. The plugin is named `agent-crew`, not `claude-crew`, because Claude Code reserves plugin names that start with `claude-` for Anthropic's own plugins (`claude plugin validate`, 2026-11-28).
+
+## Updates
+claude-crew updates itself to the newest release, meaning a tag shaped `vMAJOR.MINOR.PATCH`. Unreleased `main` commits and pre-releases are never installed.
+
+| Policy | What happens | Choose |
+|---|---|---|
+| `auto` (recommended) | At most once per 24 h, at session start, a detached background run installs the newest release; the next session shows a one-line result | `--auto-update auto` |
+| `notify` | The next session says a release is available; you run `ccrew update` | `--auto-update notify` |
+| `off` | Nothing runs; update by running the install prompt again | `--auto-update off` |
+
+To change the policy later, run `ccrew update policy auto|notify|off`. To update now, run `ccrew update`; to only check, run `ccrew update --check`. The policy and the last result live in `<.claude>/claude-crew/update.json`, which is git-ignored in a project and kept per user. The last run's output is in `update.log` beside it.
+
+**How an update runs**:
+1. `git ls-remote` finds the newest tag.
+2. The tag is cloned shallowly into `~/.cache/claude-crew/<YYYYMMDD>_<tag>`.
+3. The checked-out commit must equal the tag's commit.
+4. That release's installer runs in `--mode combine`, with your earlier choices.
+
+An update never blocks or delays a session: the hook returns in milliseconds and has a 10 s limit.
+
+**Risk.** Auto-update runs new code from the repository on your machine, unattended: the installer of the new release. These safeguards apply:
+
+| Safeguard | What it covers |
+|---|---|
+| Release tags only | Work in progress on `main` never reaches you |
+| Tag and commit must match | A moved or substituted ref is refused |
+| `SHA256SUMS` check by the installer | A damaged or partly altered download is refused (exit code 4). The check can't prove the release itself is honest, because the checksums come from the same repository |
+| Backup before write, one-command restore | Every changed file is stored first; the result line and `update.log` name the restore command |
+| Your changes kept | Files you edited are not overwritten; the result line lists them |
+| Single run, at most daily, no deletes | Two sessions never update at once, and the updater deletes nothing itself |
+
+If that's not acceptable, choose `notify` or `off`, or pin a tag or commit in the install URL; a pinned install should use `off`. In a project, an update changes tracked files (`.claude/`, `CLAUDE.md`), so review it with `git diff` before you commit.
+
+## Sessions
+
+Claude Code stores sessions per project folder, so a session started in folder A is not listed when you resume in folder B. `sessions.py` moves sessions between project folders and deletes them; the `session-manager` skill drives it from a conversation ("move sessions a,b from X to Y", "delete session z in X").
+
+```
+ccrew sessions list    --dir <folder>            # or: python3 <config>/claude-crew/sessions.py ...
+ccrew sessions delete  <id>... --from <folder> --purge   # for good: no backup, no trash; only when you ask
+python3 <config>/claude-crew/sessions.py list    --dir <folder>
+python3 <config>/claude-crew/sessions.py move    <id>... | --all --from <folder> --to <folder> [--dry-run] [--json]
+python3 <config>/claude-crew/sessions.py delete  <id>... --from <folder> [--dry-run] [--json]
+python3 <config>/claude-crew/sessions.py restore <backup.tar.gz> [--dry-run]
+```
+
+`<config>` is `$CLAUDE_CONFIG_DIR` or `~/.claude`; a project install uses `.claude/claude-crew/sessions.py`. Folders are always required and resolved to absolute paths; the target must exist and differ from the source. Python 3.8+, standard library only.
+
+| | Move | Delete |
+|---|---|---|
+| Transcript, subagent files, tool results, title | moved to the target project | moved to `<config>/trash/<stamp>/` |
+| Project path in transcripts (`cwd`, `snapshot.workingDirectory`, `live_cwd`, `trackingPath`, `trackedFileBackups` keys) | rewritten, exact path prefix only (`/a/b` never touches `/a/bc`) | n/a |
+| `history.jsonl`, `jobs/<id>/state.json`, `memory/.pending-context-update` | rewritten in place | lines dropped, job state trashed |
+| `file-history`, `session-env`, `tasks`, `security` (keyed by id) | stay | moved to trash |
+
+Safety:
+- The current session (`$CLAUDE_CODE_SESSION_ID`) and live sessions (`sessions/<pid>.json` with a running pid) are never touched: exit 3. With `--all` they are skipped.
+- Before any change, every file the command touches goes into `<config>/backups/sessions-<YYYYMMDD-HHMMSS+HHMM>.tar.gz`, and the restore command is printed. A failed step is rolled back from that backup (exit 5).
+- Nothing is removed: deletes go to the trash. Writes are atomic. `--dry-run` prints the exact plan and writes nothing. Repeating a finished command is a no-op.
+- Exit codes: 0 ok, 2 usage, 3 refused, 4 not found, 5 I/O error.
+
+Restore with `python3 <config>/claude-crew/sessions.py restore <backup>`: it puts the backed-up files back and moves what the operation created to the trash; the restore itself writes a backup, so it can be undone.
+
+For the session you are in, use Claude Code's built-in `/cd <path>`; the tool does not touch it.
+
+## Permission modes
+crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
+
+| Class | Examples | strict (default) | ask | yolo |
+|---|---|---|---|---|
+| read | `kubectl get`, `gcloud … list`, `aws … describe-*`, `git status`, `cat README.md` | Claude Code's normal rules | normal rules | runs |
+| change | `kubectl apply`, `gcloud … create`, `aws … put-*`, `git push`, `terraform apply`, `vault kv put`, `npm publish` | blocked | asks you | runs |
+| destroy | `kubectl delete`, `aws s3 rm`, `terraform destroy`, `git push --force`, `git reset --hard`, `rm`, `docker system prune` | blocked | asks you | runs |
+| secret | `cat .env`, `op read`, `vault kv get`, `gcloud secrets versions access`, `aws secretsmanager get-secret-value`, `printenv`, `export` | blocked | blocked | runs |
+| everything else | file edits, `npm test`, `python3 script.py`, CLIs outside the catalog | asks you when your Claude Code mode wouldn't (bypassPermissions, acceptEdits, auto, dontAsk); otherwise Claude Code's normal prompts | the same | runs |
+
+```text
+ccrew mode                       # the mode in effect here, and the file it comes from
+ccrew mode ask --local           # this project only (.claude/claude-crew.local.json, git-ignored)
+ccrew mode yolo --global         # every project without a local mode
+ccrew status                     # mode, where the guard is registered, CLIs found
+ccrew detect                     # catalog CLIs on this machine's PATH
+ccrew doctor                     # end-to-end check of the guard; exit 1 on a problem
+```
+
+Inside Claude Code, type `! ccrew mode ask --local`. The new mode applies from the next tool call, even in sessions that are already running. If `ccrew` isn't on your PATH, run `python3 ~/.claude/claude-crew/ccrew.py`, or `.claude/claude-crew/ccrew.py` in a project install.
+
+- **Where the mode comes from**:
+  1. the nearest `.claude/claude-crew.local.json`, searching upward from the project folder;
+  2. otherwise `~/.claude/claude-crew/mode.json`;
+  3. otherwise strict.
+
+  A local mode beats the global one whether it is stricter or looser. An unreadable mode file means strict, never the looser mode from the next file.
+- **CLIs covered**: 55 catalog groups and 264 program names:
+  - shell core, git, gh, glab;
+  - gcloud, gsutil, bq, aws, az, doctl;
+  - kubectl, oc, helm, kustomize;
+  - terraform, tofu, terragrunt, pulumi;
+  - vault, op (1Password), sops;
+  - docker, podman, compose;
+  - psql, mysql, sqlite3, mongosh, redis-cli;
+  - package publishing;
+  - Firebase, Vercel, Netlify, Fly, Wrangler, Supabase, Stripe, Heroku;
+  - ssh, scp, rsync, curl, wget, claude.
+
+  The catalog applies whether or not a CLI is installed. `ccrew detect` and the install preview list the ones on your PATH.
+- **How a command is read**:
+  - Compound commands (`&&`, `;`, pipes), `$(…)`, `sh -c`, `xargs`, `find -exec`, heredocs, and wrappers (`sudo`, `env`, `timeout`, `nice`) are taken apart.
+  - Flags before the verb count (`kubectl -n prod delete`).
+  - `--help`, and a `--dry-run` that really is dry, make a command a read.
+  - The most dangerous part decides. A command the guard can't parse counts as destroy.
+  - A variable it can't resolve, in a cloud or cluster CLI, counts as change, so in strict `kubectl get pods -n $NS` is blocked. Write the value literally, or set it earlier in the same command (`NS=prod; kubectl get pods -n $NS`). SQL that the guard can't see (a file, a pipe, an interactive prompt) counts as destroy.
+- **Claude can't loosen it**: Claude may tighten the mode. A looser `ccrew mode` (directly or through wrappers, `xargs`, or variables), an `install.py --permissions` run, and any write into the guard's folder or the mode file are blocked in strict and ask. An edit to `.claude/settings*.json` counts as change. The hook runs as `python3 -I`, so a module planted next to it is never imported. Only you can loosen the mode.
+- **Fail closed**: the hook has `onFailure: "block"`, so a broken guard blocks every call. To recover, start one session with `claude --settings '{"disableAllHooks": true}'`, then run `ccrew doctor`.
+- **Your own rules still apply**: deny and ask rules you wrote in settings files apply in every mode, and `ccrew mode` lists them. The installer removes only the four rules v0.2 wrote, and only on an update.
 
 ## How I work
 The active session is the orchestrator. Every channel between the orchestrator, its subagents, and other sessions works in both directions:
@@ -166,6 +297,7 @@ The working agreement ([`templates/CLAUDE.md`](templates/CLAUDE.md)) binds the o
 | Decision | Choice | Reason |
 |---|---|---|
 | Packaging | One source (`agents/`, `skills/`), two delivery paths: the installer copies into `.claude/` with bare names; the plugin loads them scoped | The installer allows category selection and project-over-global precedence; the plugin suits quick trials |
+| Permissions | One PreToolUse hook (crew-guard) decides from a mode file; no mode rules in settings | Settings rules merge across files and a deny or ask in any file always applies, so a project could never be looser than the global setting. A hook reads the nearest mode file, so local beats global in both directions; it fails closed |
 | Installer | Python 3.8+ standard library, plan first, backup before write, managed blocks, manifest with hashes | Deterministic, testable (168 tests), reversible with one command |
 | Model | Family alias only (`opus`, `sonnet`) | Aliases track the newest version; verified at build: `opus` ran as `claude-opus-5-5`, `sonnet` as `claude-sonnet-5-5` |
 | Reasoning depth | `effort` in frontmatter plus a "Reasoning" section in each body | There is no per-agent thinking field; effort is the calibrated control and the body sentence is documented thinking steering |
@@ -419,6 +551,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | `security-requirements` | 1 | Derive testable security requirements for a system or feature from its threat model, applicable regulatory… |
 | `security-scanning-pipeline` | 1 | Run scheduled security scanners as a pipeline |
 | `sensitive-data-scan` | 8 | Scan outputs before they are published or shared for secret values (token and key patterns, private keys,… |
+| `session-manager` | 0 | Move or delete Claude Code sessions between project folders, with a backup and restore (installed with every full profile) |
 | `siem-operations` | 1 | Operate a SIEM safely |
 | `skill-authoring` | 1 | Write or change an agent skill (SKILL.md) |
 | `slo-definition` | 2 | Define SLIs and SLOs from user journeys |
@@ -455,6 +588,12 @@ claude-crew/
 ├── SETUP.md                     install guide that Claude Code follows
 ├── install/install.py           installer (Python 3.8+, standard library)
 ├── install/test_install.py      installer tests
+├── install/guard/               crew-guard hook, the ccrew command, and the CLI catalog (permissions.json)
+├── install/test_guard.py        guard classification tests
+├── install/test_ccrew.py        ccrew tests
+├── install/e2e_guard.py         end-to-end check of the guard on real Claude Code (run by hand)
+├── install/test_update.py       updater tests (local bare repository, no network)
+├── install/test_sessions.py     session mover tests (fake config folder)
 ├── install/categories.json      8 categories and their agents
 ├── templates/                   CLAUDE.md, CLAUDE.local.md, project-context.md, global-personal.md, settings, .gitignore entries
 ├── .gitattributes               LF line endings for text; binary rules
@@ -488,13 +627,15 @@ claude-crew/
 |---|---|---|
 | Catalog consistency | `python3 scripts/check-catalog.py` | Every table skill exists; names match folders; required sections and standard lines present; links resolve; no orphan skills; no collision-prone references; skill descriptions of 250 characters or fewer; every `agent-crew:` reference names an existing agent or skill; every agent has a routing row; README agent and skill counts match; no fields plugins ignore. Exits 1 on any issue |
 | Plugin validation | `claude plugin validate .` | Manifest and components load |
-| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 168 tests: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed-block conflicts and markers, line endings and BOM, machine limits, depth-1 skill selection, container limits, local time, catalog checks, global, detection traps, conflicts, integrity, SETUP.md rules |
+| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 480 tests: installer (194: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed blocks, line endings and BOM, machine limits, guard and update hooks, SETUP.md rules), guard (139, about 4,300 assertions, including every bypass from three appsec reviews), ccrew (22), updater (63, local bare repository), session mover (62) |
+| Guard end to end | `python3 install/e2e_guard.py` | 14 checks on real Claude Code (claude -p, haiku): each mode with read, destroy, and secret calls; default strict; the model cannot loosen the mode; a broken guard blocks every call; a mode switch reaches a running session |
 | Checksums | `python3 scripts/release.py --check` | `SHA256SUMS` matches the files |
 | Runtime probe | `claude -p --plugin-dir . --model haiku -- "Delegate to agent-crew:<agent> …"` asking for the model used, skills visible, and instruction conflicts | The alias resolves to the newest model, every table skill is visible, no conflicting instructions |
 
 At build time all 36 agents were probed: every one resolved to the expected model and saw every skill in its table; the instruction conflicts the probes found were fixed.
 
 ## Known limitations
+- crew-guard reads the command text Claude writes, and shell text can be written in endless ways. It was hardened through three independent bypass reviews, but no text classifier is complete. That is why strict never approves anything and asks about whatever it cannot classify. The guard can't see what a script or interpreter does: `python3 deploy.py`, SQL in a file, or a program that calls `kubectl` itself. In strict those are asked about, and in ask they get Claude Code's normal prompts. Secret detection covers file readers, the Read tool, and MCP path inputs, not every program that can print a file.
 - Facts were verified on 2026-11-28; standards move (for example MITRE ATT&CK v20.1, OWASP Top 10:2025, OWASP Top 10 for LLM Applications 2026, CVSS v4.0, WCAG 2.2, ISO/IEC 27001:2022, NIST SP 800-61 Rev. 3). Re-verify before relying on a version-specific detail.
 - iso.org, EUR-Lex, eCFR, and some national legislation portals block automated reading; citations from them come from secondary sources and are labelled as such.
 - The legal skills give multi-jurisdiction examples, not a complete map of the world's laws. `regulatory-mapping` finds the laws in scope for each case, and counsel confirms them.
@@ -513,6 +654,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.0 | 2026-11-29 | Permission modes (strict default, ask, yolo) through one fail-closed PreToolUse hook, crew-guard, with a catalog of 60+ CLI groups, `ccrew mode --local/--global`, and three independent bypass reviews; agent cap 20 whatever the machine, plus a "spawn N" rule; permanent install command (`main/SETUP.md` resolves the newest release) and auto-update (auto, notify, off); `ccrew sessions` and the `session-manager` skill move or delete sessions between project folders, with backup, restore, and `--purge` |
 | 0.2.2 | 2026-11-28 | Work-item tree in the working agreement and `orchestration`: milestone, program, user story or epic, task, sub-task or bug sub-task, each with an owner, Ready, and Done, agreed in a two-round discussion between delivery-program-manager, product-manager, tech-lead, backend-engineer, and qa-engineer. Tests run once per story or epic; tasks run static checks and the build and get a review by another role; defect routing. Wording aligned in 5 agents and 12 skills |
 | 0.2.1 | 2026-11-28 | `SETUP.md` detects an existing global install and recommends the bare minimum for a project; it reminds the user to restart running sessions. README: install scenario for a project on top of a global install, agent and skill precedence, and three known limitations (duplicate working agreement, bare-name collisions with `/add-dir` agents, global reply language) |
 | 0.2.0 | 2026-11-28 | One-prompt install (`SETUP.md`, `install/`, `templates/`); working agreement; epic delivery and test rules; solve-before-asking escalation; Mermaid and currency formats; `code-review` renamed `code-change-review`; jurisdiction-neutral legal skills; skill descriptions ≤250 characters; `finops-analyst` (36 agents) and `finops-governance` (176 skills); machine limits measured at install; engineering-quality and image-pinning rules; installer hardened after an independent review; project renamed from koding-server to claude-crew, plugin name `agent-crew` |

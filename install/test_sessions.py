@@ -1,0 +1,827 @@
+"""Tests for guard/sessions.py: moving and deleting Claude Code sessions.
+
+Run: cd install && python3 -m unittest test_sessions
+
+Every test builds a fake config directory under .cache/test-sessions (CLAUDE_CONFIG_DIR points at it); the real
+~/.claude is never read or written. Python 3.8+, standard library only.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MODULE_PATH = Path(__file__).resolve().parent / "guard" / "sessions.py"
+SCRATCH = Path(__file__).resolve().parent.parent / ".cache" / "test-sessions"
+SPEC = importlib.util.spec_from_file_location("sessions", MODULE_PATH)
+sessions = importlib.util.module_from_spec(SPEC)
+sys.modules["sessions"] = sessions
+SPEC.loader.exec_module(sessions)
+
+CURRENT_ID = "ffffffff-0000-4000-8000-000000000000"
+TIME_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$")
+
+
+def sid(n, tail="1111-4222-8333-444455556666"):
+    return f"{n:08x}-{tail}"
+
+
+def jl(obj, ascii_only=False):
+    return (json.dumps(obj, separators=(",", ":"), ensure_ascii=ascii_only) + "\n").encode("utf-8")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(dir=SCRATCH)).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.config = self.tmp / "config"
+        self.config.mkdir()
+        self.work = self.tmp / "work"
+        self.src = self.folder("a/b")
+        self.dst = self.folder("dst")
+        patcher = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config),
+                                               "CLAUDE_CODE_SESSION_ID": CURRENT_ID})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # fixtures
+    def folder(self, name):
+        path = self.work / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def proj(self, folder):
+        return self.config / "projects" / sessions.encode_folder(str(folder))
+
+    def transcript(self, old, session, prompt, titles=True):
+        """Realistic transcript lines; index meaning is used by the move tests."""
+        old = str(old)
+        lines = [
+            jl({"type": "user", "message": {"role": "user", "content": prompt + " in " + old + "/src"},
+                "cwd": old, "sessionId": session, "timestamp": "2026-11-29T01:00:00.000Z"}),
+            jl({"type": "attachment", "cwd": old + "/sub", "sessionId": session,
+                "attachment": {"type": "environment", "snapshot": {"workingDirectory": old + "/sub", "note": old}}}),
+            jl({"type": "user", "cwd": old, "sessionId": session, "message": {"role": "user", "content": []},
+                "serverClassifierContext": {"request": "r1", "context": {
+                    "git_state": {"cwd": old, "branch": "main"}, "live_cwd": old, "note": old}}}),
+            jl({"type": "file-history-snapshot", "messageId": "m1", "snapshot": {
+                "messageId": "m1", "trackedFileBackups": {old + "/a.py": {"backupFileName": "h@v1"},
+                                                          "/other/x.py": {"backupFileName": "h2@v1"}}}}),
+            jl({"type": "file-history-delta", "messageId": "m1", "trackingPath": old + "/src/a.py",
+                "backup": {"backupFileName": "h3@v1"}}),
+            jl({"type": "assistant", "cwd": old, "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "I edited " + old + "/a.py"}]}}),
+            jl({"type": "user", "cwd": old + "c", "message": {"role": "user", "content": "sibling"}}),
+            jl({"type": "user", "cwd": "/elsewhere/project", "message": {"role": "user", "content": "other"}}),
+            b'{"type":"user","cwd":"' + old.encode() + b'" BROKEN\n',
+            b"\xff\xfe not utf-8 " + old.encode() + b"\n",
+        ]
+        if titles:
+            lines.append(jl({"type": "ai-title", "aiTitle": "Generated title"}))
+            lines.append(jl({"type": "custom-title", "customTitle": "Renamed in transcript"}))
+        return lines
+
+    def add_session(self, folder, session, prompt="hello", mtime=1_700_000_000, custom_json=None, titles=True,
+                    no_final_newline=False, queue=True):
+        old = str(folder)
+        project = self.proj(folder)
+        project.mkdir(parents=True, exist_ok=True)
+        lines = self.transcript(old, session, prompt, titles)
+        if no_final_newline:
+            lines[-1] = lines[-1].rstrip(b"\n")
+        (project / f"{session}.jsonl").write_bytes(b"".join(lines))
+        os.utime(project / f"{session}.jsonl", (mtime, mtime))
+        sub = project / session / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-1.jsonl").write_bytes(jl({"type": "user", "cwd": old, "isSidechain": True}) +
+                                            jl({"type": "user", "cwd": old + "c"}))
+        (sub / "agent-1.meta.json").write_text(json.dumps({"agentType": "x", "note": old}))
+        (project / session / "tool-results").mkdir()
+        (project / session / "tool-results" / "out.txt").write_text("path " + old + "/f\n")
+        if custom_json:
+            (project / session / "custom-title.json").write_text(json.dumps({"customTitle": custom_json}))
+        for store, name in (("file-history", "h@v1"), ("session-env", "env"), ("tasks", "1.json")):
+            (self.config / store / session).mkdir(parents=True, exist_ok=True)
+            (self.config / store / session / name).write_text("keyed by id " + session)
+        (self.config / "security").mkdir(exist_ok=True)
+        (self.config / "security" / f"security_warnings_state_{session}.json").write_text("{}")
+        with open(self.config / "history.jsonl", "ab") as hist:
+            hist.write(jl({"display": "typed", "timestamp": 1, "project": old, "sessionId": session}))
+        if queue:
+            memory = project / "memory"
+            memory.mkdir(exist_ok=True)
+            with open(memory / ".pending-context-update", "a") as pending:
+                pending.write(str(project / f"{session}.jsonl") + "\n")
+        return session
+
+    def add_job(self, folder, session):
+        job = self.config / "jobs" / session[:8]
+        job.mkdir(parents=True, exist_ok=True)
+        state = {"state": "done", "sessionId": session, "cwd": str(folder) + "/sub",
+                 "linkScanPath": str(self.proj(folder) / f"{session}.jsonl"), "name": "job"}
+        (job / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+        (job / "timeline.jsonl").write_text('{"t":1}\n')
+
+    def add_live(self, session, pid):
+        (self.config / "sessions").mkdir(exist_ok=True)
+        (self.config / "sessions" / f"{pid}.json").write_text(
+            json.dumps({"pid": pid, "sessionId": session, "cwd": str(self.src)}))
+
+    # helpers
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = sessions.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def move(self, *ids, **kw):
+        extra = list(kw.get("extra", []))
+        return self.run_cli("move", *ids, "--from", kw.get("src", self.src), "--to", kw.get("dst", self.dst), *extra)
+
+    def snapshot(self, root=None, skip=(), dirs=False):
+        root = root or self.tmp
+        result = {}
+        for path in sorted(root.rglob("*")):
+            rel = path.relative_to(root).as_posix()
+            if any(rel == s or rel.startswith(s + "/") for s in skip):
+                continue
+            if path.is_symlink():
+                result[rel] = ("link", os.readlink(path))
+            elif path.is_dir():
+                if dirs:
+                    result[rel] = ("dir",)
+            else:
+                result[rel] = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+        return result
+
+    def state(self):
+        """Config tree without the backup and trash directories (what a restore must reproduce)."""
+        return self.snapshot(self.config, skip=("backups", "trash"))
+
+    def backups(self):
+        folder = self.config / "backups"
+        return sorted(folder.glob("*.tar.gz"), key=lambda p: p.stat().st_mtime_ns) if folder.exists() else []
+
+    def read_lines(self, path):
+        return Path(path).read_bytes().split(b"\n")
+
+
+class EncodingTests(unittest.TestCase):
+    def test_encode_folder_table(self):
+        rows = [
+            ("/home/u/a_b.c", "-home-u-a-b-c"),
+            ("/x/proj a", "-x-proj-a"),
+            ("/x/a.b_c d", "-x-a-b-c-d"),
+            ("/x/é", "-x--"),
+            ("/x/日本", "-x---"),
+            ("/x/😀", "-x---"),  # JavaScript counts a surrogate pair as two units
+            ("/x/Mixed123", "-x-Mixed123"),
+            ("", ""),
+        ]
+        for raw, want in rows:
+            with self.subTest(raw=raw):
+                self.assertEqual(sessions.encode_folder(raw), want)
+
+    def test_rewrite_prefix_boundaries(self):
+        rows = [
+            ("/a/b", "/a/b", "/n", "/n"),               # equal to the prefix
+            ("/a/b/c.py", "/a/b", "/n", "/n/c.py"),     # child
+            ("/a/bc", "/a/b", "/n", None),              # sibling sharing a string prefix
+            ("/a/bc/d", "/a/b", "/n", None),
+            ("/a", "/a/b", "/n", None),                 # parent
+            ("/x/a/b", "/a/b", "/n", None),             # not anchored at the start
+            ("", "/a/b", "/n", None),
+            ("/a/b/", "/a/b", "/n", "/n/"),
+            ("/a/b/é", "/a/b", "/n", "/n/é"),
+        ]
+        for value, old, new, want in rows:
+            with self.subTest(value=value):
+                self.assertEqual(sessions.rewrite_prefix(value, old, new), want)
+
+
+class ListTests(Base):
+    def test_list_shows_fields_and_orders_by_activity(self):
+        self.add_session(self.src, sid(1), prompt="first   prompt\twith   spaces", mtime=1_700_000_000)
+        self.add_session(self.src, sid(2), mtime=1_700_100_000, titles=False)
+        code, out, _ = self.run_cli("list", "--dir", self.src)
+        self.assertEqual(code, 0)
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(sid(2)))
+        self.assertIn("Renamed in transcript", lines[1])
+        self.assertIn('"first prompt with spaces in', lines[1])
+        self.assertRegex(lines[1], r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}")
+
+    def test_title_precedence_custom_json_then_transcript_custom_then_generated(self):
+        self.add_session(self.src, sid(1), custom_json="From custom-title.json")
+        self.add_session(self.src, sid(2))
+        project = self.proj(self.src)
+        with open(project / f"{sid(3)}.jsonl", "wb") as fh:
+            fh.write(jl({"type": "ai-title", "aiTitle": "Only generated"}))
+        data = json.loads(self.run_cli("list", "--dir", self.src, "--json")[1])
+        titles = {s["id"]: s["title"] for s in data["sessions"]}
+        self.assertEqual(titles[sid(1)], "From custom-title.json")
+        self.assertEqual(titles[sid(2)], "Renamed in transcript")
+        self.assertEqual(titles[sid(3)], "Only generated")
+
+    def test_long_prompt_is_trimmed_and_wrappers_skipped(self):
+        project = self.proj(self.src)
+        project.mkdir(parents=True)
+        with open(project / f"{sid(1)}.jsonl", "wb") as fh:
+            fh.write(jl({"type": "user", "message": {"content": "<command-name>/x</command-name>"}}))
+            fh.write(jl({"type": "user", "message": {"content": [{"type": "text", "text": "w" * 200}]}}))
+        row = json.loads(self.run_cli("list", "--dir", self.src, "--json")[1])["sessions"][0]
+        self.assertEqual(len(row["first_prompt"]), sessions.PROMPT_WIDTH)
+        self.assertTrue(row["first_prompt"].endswith("..."))
+
+    def test_status_marks_current_and_live(self):
+        self.add_session(self.src, CURRENT_ID)
+        self.add_session(self.src, sid(1))
+        self.add_session(self.src, sid(2))
+        self.add_live(sid(1), os.getpid())
+        rows = {s["id"]: s["status"] for s in json.loads(self.run_cli("list", "--dir", self.src, "--json")[1])["sessions"]}
+        self.assertEqual(rows, {CURRENT_ID: "current", sid(1): "live", sid(2): ""})
+
+    def test_zero_sessions(self):
+        code, out, _ = self.run_cli("list", "--dir", self.src)
+        self.assertEqual((code, "No sessions" in out), (0, True))
+        self.proj(self.src).mkdir(parents=True)
+        self.assertEqual(self.run_cli("list", "--dir", self.src, "--json")[0], 0)
+
+    def test_folder_with_spaces_dots_underscores_unicode(self):
+        weird = self.folder("my proj.v2_é 日本")
+        self.add_session(weird, sid(1))
+        self.assertTrue(self.proj(weird).name.startswith("-"))
+        self.assertNotRegex(self.proj(weird).name, r"[^A-Za-z0-9-]")
+        code, out, _ = self.run_cli("list", "--dir", weird)
+        self.assertIn(sid(1), out)
+
+    def test_local_time_format_follows_the_timezone(self):
+        old_tz = os.environ.get("TZ")
+        self.addCleanup(lambda: (os.environ.__setitem__("TZ", old_tz) if old_tz is not None
+                                 else os.environ.pop("TZ", None), time.tzset()))
+        for tz, suffix in (("WIB-7", "+07:00"), ("UTC0", "+00:00"), ("NST3:30", "-03:30"), ("IST-5:30", "+05:30")):
+            with self.subTest(tz=tz):
+                os.environ["TZ"] = tz
+                time.tzset()
+                text = sessions.local_time(1_700_000_000)
+                self.assertRegex(text, TIME_FORMAT)
+                self.assertTrue(text.endswith(suffix), text)
+        os.environ["TZ"] = "WIB-7"
+        time.tzset()
+        self.add_session(self.src, sid(1), mtime=1_700_000_000)
+        self.assertIn("2023-11-15 05:13 +07:00", self.run_cli("list", "--dir", self.src)[1])
+
+
+class MoveTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.s1, self.s2 = self.add_session(self.src, sid(1)), self.add_session(self.src, sid(2))
+        self.original = self.read_lines(self.proj(self.src) / f"{self.s1}.jsonl")
+
+    def moved(self, session=None):
+        return self.proj(self.dst) / f"{session or self.s1}.jsonl"
+
+    def test_move_rewrites_exactly_the_path_fields(self):
+        code, out, _ = self.move(self.s1)
+        self.assertEqual(code, 0, out)
+        old, new = str(self.src), str(self.dst)
+        lines = self.read_lines(self.moved())
+        self.assertEqual(len(lines), len(self.original))
+        user = json.loads(lines[0])
+        self.assertEqual(user["cwd"], new)                                         # path equal to the prefix
+        self.assertIn(old + "/src", user["message"]["content"])                    # free text is never touched
+        attach = json.loads(lines[1])
+        self.assertEqual(attach["attachment"]["snapshot"]["workingDirectory"], new + "/sub")
+        self.assertEqual(attach["attachment"]["snapshot"]["note"], old)            # not a path field
+        self.assertEqual(attach["cwd"], new + "/sub")
+        ctx = json.loads(lines[2])["serverClassifierContext"]["context"]
+        self.assertEqual((ctx["live_cwd"], ctx["git_state"]["cwd"], ctx["note"]), (new, new, old))
+        backups = json.loads(lines[3])["snapshot"]["trackedFileBackups"]
+        self.assertEqual(sorted(backups), sorted([new + "/a.py", "/other/x.py"]))
+        self.assertEqual(backups[new + "/a.py"], {"backupFileName": "h@v1"})
+        self.assertEqual(json.loads(lines[4])["trackingPath"], new + "/src/a.py")
+
+    def test_lookalike_and_unparseable_lines_stay_byte_identical(self):
+        self.move(self.s1)
+        lines = self.read_lines(self.moved())
+        for index, why in ((6, "/a/bc sibling"), (7, "unrelated"),
+                           (8, "unparseable json"), (9, "invalid utf-8")):
+            with self.subTest(why=why):
+                self.assertEqual(lines[index], self.original[index])
+        self.assertEqual(lines[10:], self.original[10:])                           # titles untouched
+        assistant = json.loads(lines[5])                                           # only its cwd field changes
+        self.assertEqual(assistant["cwd"], str(self.dst))
+        self.assertEqual(assistant["message"], json.loads(self.original[5])["message"])
+
+    def test_missing_final_newline_is_preserved(self):
+        solo = self.add_session(self.src, sid(9), no_final_newline=True)
+        original = (self.proj(self.src) / f"{solo}.jsonl").read_bytes()
+        self.assertFalse(original.endswith(b"\n"))
+        self.move(solo)
+        data = self.moved(solo).read_bytes()
+        self.assertFalse(data.endswith(b"\n"))
+        self.assertEqual(data.count(b"\n"), original.count(b"\n"))
+
+    def test_unicode_path_in_escaped_form_is_rewritten(self):
+        src, dst = self.folder("café ü"), self.folder("日本 x")
+        session = sid(5)
+        project = self.proj(src)
+        project.mkdir(parents=True)
+        (project / f"{session}.jsonl").write_bytes(jl({"type": "user", "cwd": str(src) + "/é"}, ascii_only=True))
+        self.assertEqual(self.move(session, src=src, dst=dst)[0], 0)
+        moved = json.loads((self.proj(dst) / f"{session}.jsonl").read_bytes())
+        self.assertEqual(moved["cwd"], str(dst) + "/é")
+
+    def test_session_directory_and_subagent_files(self):
+        self.move(self.s1)
+        new, old = str(self.dst), str(self.src)
+        folder = self.proj(self.dst) / self.s1
+        agent = [json.loads(line) for line in (folder / "subagents" / "agent-1.jsonl").read_text().splitlines()]
+        self.assertEqual([a["cwd"] for a in agent], [new, old + "c"])
+        self.assertEqual(json.loads((folder / "subagents" / "agent-1.meta.json").read_text())["note"], old)
+        self.assertEqual((folder / "tool-results" / "out.txt").read_text(), f"path {old}/f\n")
+        self.assertFalse((self.proj(self.src) / self.s1).exists())
+        self.assertFalse((self.proj(self.src) / f"{self.s1}.jsonl").exists())
+
+    def test_custom_title_json_moves_with_the_session(self):
+        session = self.add_session(self.src, sid(7), custom_json="Keep me")
+        self.move(session)
+        data = json.loads(self.run_cli("list", "--dir", self.dst, "--json")[1])
+        self.assertEqual(data["sessions"][0]["title"], "Keep me")
+
+    def test_other_sessions_stay(self):
+        self.move(self.s1)
+        self.assertTrue((self.proj(self.src) / f"{self.s2}.jsonl").exists())
+        self.assertEqual(self.read_lines(self.proj(self.src) / f"{self.s2}.jsonl")[0],
+                         self.transcript(self.src, self.s2, "hello")[0].rstrip(b"\n"))
+
+    def test_history_rewritten_only_for_the_moved_session(self):
+        self.move(self.s1)
+        rows = [json.loads(line) for line in (self.config / "history.jsonl").read_text().splitlines()]
+        by_id = {r["sessionId"]: r["project"] for r in rows}
+        self.assertEqual(by_id, {self.s1: str(self.dst), self.s2: str(self.src)})
+
+    def test_history_without_matching_lines_is_not_rewritten(self):
+        third = self.add_session(self.folder("third"), sid(9), queue=False)
+        history = self.config / "history.jsonl"
+        history.write_bytes(jl({"display": "x", "project": "/elsewhere", "sessionId": "unrelated-0001"}))
+        os.utime(history, ns=(5, 5))
+        before = history.read_bytes()
+        code, out, _ = self.run_cli("move", third, "--from", self.work / "third", "--to", self.dst)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((history.read_bytes(), history.stat().st_mtime_ns), (before, 5))
+        self.assertNotIn("history.jsonl", out)
+
+    def test_job_state_rewritten_in_place_with_formatting(self):
+        self.add_job(self.src, self.s1)
+        self.move(self.s1)
+        text = (self.config / "jobs" / self.s1[:8] / "state.json").read_text()
+        state = json.loads(text)
+        self.assertEqual(state["cwd"], str(self.dst) + "/sub")
+        self.assertEqual(state["linkScanPath"], str(self.proj(self.dst) / f"{self.s1}.jsonl"))
+        self.assertTrue(text.startswith("{\n  \"state\"") and text.endswith("}\n"))
+        self.assertEqual((self.config / "jobs" / self.s1[:8] / "timeline.jsonl").read_text(), '{"t":1}\n')
+
+    def test_job_state_of_another_session_with_the_same_short_id_is_untouched(self):
+        twin = sid(1, "9999-4222-8333-444455556666")
+        self.add_job(self.src, twin)
+        before = (self.config / "jobs" / self.s1[:8] / "state.json").read_bytes()
+        self.move(self.s1)
+        self.assertEqual((self.config / "jobs" / self.s1[:8] / "state.json").read_bytes(), before)
+
+    def test_session_keyed_stores_stay_in_place(self):
+        before = {k: v for k, v in self.state().items()
+                  if k.startswith(("file-history/", "session-env/", "tasks/", "security/"))}
+        self.move(self.s1, self.s2)
+        after = {k: v for k, v in self.state().items()
+                 if k.startswith(("file-history/", "session-env/", "tasks/", "security/"))}
+        self.assertEqual(before, after)
+        self.assertTrue(before)
+
+    def test_pending_queue_follows_the_transcript(self):
+        self.move(self.s1)
+        queue = (self.proj(self.src) / "memory" / ".pending-context-update").read_text().splitlines()
+        self.assertEqual(sorted(queue), sorted([str(self.moved()), str(self.proj(self.src) / f"{self.s2}.jsonl")]))
+        self.assertTrue((self.proj(self.src) / "memory").is_dir())
+
+    def test_memory_directory_never_moves(self):
+        (self.proj(self.src) / "memory" / "note.md").write_text("keep")
+        self.move(self.s1, self.s2)
+        self.assertEqual((self.proj(self.src) / "memory" / "note.md").read_text(), "keep")
+        self.assertFalse((self.proj(self.dst) / "memory").exists())
+
+    def test_mtime_of_the_transcript_is_preserved(self):
+        self.move(self.s1)
+        self.assertEqual(int(self.moved().stat().st_mtime), 1_700_000_000)
+
+    def test_summary_reports_backup_restore_command_and_resume_hint(self):
+        code, out, _ = self.move(self.s1)
+        self.assertRegex(out, r"Backup:\s+\S+sessions-\d{8}-\d{6}[+-]\d{4}\.tar\.gz")
+        self.assertIn("Restore: python3", out)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_all_moves_every_movable_session_and_skips_current_and_live(self):
+        cur = self.add_session(self.src, CURRENT_ID)
+        live = self.add_session(self.src, sid(3))
+        self.add_live(live, os.getpid())
+        code, out, _ = self.run_cli("move", "--all", "--from", self.src, "--to", self.dst)
+        self.assertEqual(code, 0, out)
+        moved = {p.stem for p in self.proj(self.dst).glob("*.jsonl")}
+        self.assertEqual(moved, {self.s1, self.s2})
+        self.assertIn("skipped", out)
+        self.assertTrue((self.proj(self.src) / f"{cur}.jsonl").exists())
+        self.assertTrue((self.proj(self.src) / f"{live}.jsonl").exists())
+
+    def test_many_sessions(self):
+        ids = [self.add_session(self.src, sid(100 + n), queue=False) for n in range(40)]
+        self.assertEqual(self.run_cli("move", "--all", "--from", self.src, "--to", self.dst)[0], 0)
+        self.assertEqual({p.stem for p in self.proj(self.dst).glob("*.jsonl")}, set(ids) | {self.s1, self.s2})
+
+    def test_all_with_zero_sessions_is_a_no_op(self):
+        empty = self.folder("empty")
+        before = self.state()
+        code, out, _ = self.run_cli("move", "--all", "--from", empty, "--to", self.dst)
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to do", out)
+        self.assertEqual((self.state(), self.backups()), (before, []))
+
+    def test_rerun_is_a_no_op(self):
+        self.assertEqual(self.move(self.s1)[0], 0)
+        after = self.state()
+        code, out, _ = self.move(self.s1)
+        self.assertEqual(code, 0)
+        self.assertIn("already in the target", out)
+        self.assertEqual((self.state(), len(self.backups())), (after, 1))
+
+    def test_dry_run_prints_the_plan_and_writes_nothing(self):
+        self.add_job(self.src, self.s1)
+        before = self.snapshot(dirs=True)
+        mtimes = {p: p.stat().st_mtime_ns for p in self.tmp.rglob("*")}
+        code, out, _ = self.move(self.s1, extra=["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.snapshot(dirs=True), before)
+        self.assertEqual({p: p.stat().st_mtime_ns for p in self.tmp.rglob("*")}, mtimes)
+        self.assertFalse((self.config / "backups").exists())
+        self.assertFalse((self.config / "trash").exists())
+        self.assertIn("Plan (dry run)", out)
+        self.assertRegex(out, r"rewrite\s+projects/\S+/%s\.jsonl: 6 of 12 line\(s\) rewritten" % self.s1)
+        self.assertIn("move     projects/", out)
+        self.assertIn("jobs/", out)
+        self.assertIn("history.jsonl", out)
+
+    def test_dry_run_json_matches_the_real_run(self):
+        plan = json.loads(self.move(self.s1, extra=["--dry-run", "--json"])[1])
+        real = json.loads(self.move(self.s1, extra=["--json"])[1])
+        self.assertTrue(plan["dry_run"] and not real["dry_run"])
+        self.assertEqual(plan["steps"], real["steps"])
+        self.assertIsNone(plan["backup"])
+        self.assertTrue(Path(real["backup"]).exists())
+
+    def test_current_session_is_refused_even_when_listed(self):
+        self.add_session(self.src, CURRENT_ID)
+        before = self.state()
+        code, _, err = self.move(CURRENT_ID, self.s1)
+        self.assertEqual(code, 3)
+        self.assertIn("current session", err)
+        self.assertIn("/cd", err)
+        self.assertEqual((self.state(), self.backups()), (before, []))
+
+    def test_live_session_is_refused(self):
+        self.add_live(self.s1, os.getpid())
+        before = self.state()
+        code, _, err = self.move(self.s1, self.s2)
+        self.assertEqual(code, 3)
+        self.assertIn(f"live (pid {os.getpid()})", err)
+        self.assertEqual(self.state(), before)
+
+    def test_stale_session_file_with_a_dead_pid_is_not_live(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        self.add_live(self.s1, proc.pid)
+        self.assertEqual(self.move(self.s1)[0], 0)
+
+    def test_missing_id_lists_valid_ids_and_changes_nothing(self):
+        before = self.state()
+        code, _, err = self.move(self.s1, "nope-0000")
+        self.assertEqual(code, 4)
+        self.assertIn("nope-0000", err)
+        self.assertIn(self.s1, err)
+        self.assertIn(self.s2, err)
+        self.assertEqual(self.state(), before)
+
+    def test_same_source_and_target_is_a_usage_error(self):
+        code, _, err = self.move(self.s1, dst=self.src)
+        self.assertEqual(code, 2)
+        self.assertIn("same", err)
+
+    def test_different_folders_with_the_same_encoding_are_the_same_project(self):
+        one, two = self.folder("x_y"), self.folder("x.y")
+        self.assertEqual(sessions.encode_folder(str(one)), sessions.encode_folder(str(two)))
+        self.add_session(one, sid(4))
+        self.assertEqual(self.move(sid(4), src=one, dst=two)[0], 2)
+
+    def test_missing_target_folder(self):
+        code, _, err = self.move(self.s1, dst=self.work / "does-not-exist")
+        self.assertEqual(code, 4)
+        self.assertIn("target folder does not exist", err)
+        self.assertFalse(self.proj(self.work / "does-not-exist").exists())
+
+    def test_relative_and_symlinked_folders_are_resolved(self):
+        link = self.work / "link-to-dst"
+        os.symlink(self.dst, link)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.work)
+        code, out, _ = self.run_cli("move", self.s1, "--from", "a/b", "--to", "link-to-dst")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.moved().read_bytes().split(b"\n")[0])["cwd"], str(self.dst))
+
+    def test_target_already_holding_the_id_is_refused(self):
+        self.add_session(self.dst, self.s1)
+        before = self.state()
+        code, _, err = self.move(self.s1, self.s2)
+        self.assertEqual(code, 3)
+        self.assertIn("already present", err)
+        self.assertEqual(self.state(), before)
+
+    def test_usage_errors(self):
+        for argv in (["move", "--from", self.src, "--to", self.dst],
+                     ["move", self.s1, "--all", "--from", self.src, "--to", self.dst],
+                     ["move", self.s1, "--from", self.src],
+                     ["delete", "--from", self.src],
+                     ["move", "../escape", "--from", self.src, "--to", self.dst],
+                     ["move", "a/b", "--from", self.src, "--to", self.dst],
+                     ["move", self.s1, "--from", "/", "--to", self.dst],
+                     ["bogus"], [], ["restore"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv)[0], 2)
+
+    def test_io_error_rolls_back_from_the_backup(self):
+        self.add_job(self.src, self.s1)
+        before = self.state()
+        real = sessions.transform_file
+        calls = {"n": 0}
+
+        def flaky(path, fn, write, park):
+            if write and path.name == "history.jsonl":
+                raise OSError("disk full")
+            calls["n"] += 1
+            return real(path, fn, write, park)
+
+        with mock.patch.object(sessions, "transform_file", flaky):
+            code, _, err = self.move(self.s1, self.s2)
+        self.assertEqual(code, 5)
+        self.assertIn("rolled back", err)
+        self.assertGreater(calls["n"], 0)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_large_transcript_has_every_line_rewritten(self):
+        project = self.proj(self.src)
+        big = sid(50)
+        old = str(self.src)
+        with open(project / f"{big}.jsonl", "wb") as fh:
+            for n in range(3000):
+                fh.write(jl({"type": "user", "cwd": old, "n": n, "pad": "x" * 200}))
+        self.assertEqual(self.move(big)[0], 0)
+        lines = self.moved(big).read_bytes().splitlines()
+        self.assertEqual(len(lines), 3000)
+        self.assertTrue(all(json.loads(line)["cwd"] == str(self.dst) for line in lines))
+
+
+class DeleteTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.s1, self.s2 = self.add_session(self.src, sid(1)), self.add_session(self.src, sid(2))
+        self.add_job(self.src, self.s1)
+
+    def delete(self, *ids, extra=()):
+        return self.run_cli("delete", *ids, "--from", self.src, *extra)
+
+    def test_delete_moves_every_artifact_to_the_trash_and_removes_nothing(self):
+        before = self.snapshot(self.config, skip=("backups", "trash"))
+        with mock.patch.object(os, "remove", side_effect=AssertionError("os.remove")), \
+                mock.patch.object(os, "unlink", side_effect=AssertionError("os.unlink")), \
+                mock.patch.object(shutil, "rmtree", side_effect=AssertionError("rmtree")):
+            code, out, _ = self.delete(self.s1)
+        self.assertEqual(code, 0, out)
+        trash = sorted((self.config / "trash").iterdir())
+        self.assertEqual(len(trash), 1)
+        self.assertRegex(trash[0].name, r"^\d{8}-\d{6}[+-]\d{4}$")
+        batch = self.snapshot(trash[0])
+        for rel in (f"projects/{self.proj(self.src).name}/{self.s1}.jsonl",
+                    f"projects/{self.proj(self.src).name}/{self.s1}/subagents/agent-1.jsonl",
+                    f"file-history/{self.s1}/h@v1", f"session-env/{self.s1}/env", f"tasks/{self.s1}/1.json",
+                    f"security/security_warnings_state_{self.s1}.json", f"jobs/{self.s1[:8]}/state.json"):
+            self.assertIn(rel, batch)
+            self.assertEqual(batch[rel], before[rel])                  # same bytes, moved, not copied and lost
+            self.assertNotIn(rel, self.state())
+        self.assertTrue((self.proj(self.src) / f"{self.s2}.jsonl").exists())
+        self.assertIn(f"file-history/{self.s2}/h@v1", self.state())
+
+    def test_history_and_queue_lines_of_the_session_are_dropped(self):
+        self.delete(self.s1)
+        rows = [json.loads(line) for line in (self.config / "history.jsonl").read_text().splitlines()]
+        self.assertEqual([r["sessionId"] for r in rows], [self.s2])
+        queue = (self.proj(self.src) / "memory" / ".pending-context-update").read_text().splitlines()
+        self.assertEqual(queue, [str(self.proj(self.src) / f"{self.s2}.jsonl")])
+
+    def test_job_dir_of_another_session_is_left_alone(self):
+        twin = sid(1, "9999-4222-8333-444455556666")
+        self.add_session(self.src, twin)
+        self.delete(twin)
+        self.assertTrue((self.config / "jobs" / self.s1[:8] / "state.json").exists())
+
+    def test_delete_backup_restores_byte_identical(self):
+        before = self.state()
+        self.delete(self.s1, self.s2)
+        self.assertNotEqual(self.state(), before)
+        backup = self.backups()[0]
+        code, out, _ = self.run_cli("restore", backup)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.state(), before)
+
+    def test_dry_run_changes_nothing(self):
+        before = self.snapshot(dirs=True)
+        code, out, _ = self.delete(self.s1, extra=["--dry-run"])
+        self.assertEqual((code, self.snapshot(dirs=True)), (0, before))
+        self.assertEqual(out.count("  trash    "), 7)
+        self.assertIn("Dry run", out)
+
+    def test_rerun_is_a_no_op(self):
+        self.delete(self.s1)
+        after = self.state()
+        code, out, _ = self.delete(self.s1)
+        self.assertEqual(code, 0)
+        self.assertIn("already deleted", out)
+        self.assertEqual((self.state(), len(self.backups()), len(list((self.config / "trash").iterdir()))),
+                         (after, 1, 1))
+
+    def test_unknown_id(self):
+        code, _, err = self.delete(self.s1, sid(77))
+        self.assertEqual(code, 4)
+        self.assertIn(sid(77), err)
+        self.assertTrue((self.proj(self.src) / f"{self.s1}.jsonl").exists())
+
+    def test_current_and_live_are_refused(self):
+        self.add_session(self.src, CURRENT_ID)
+        self.add_live(self.s2, os.getpid())
+        before = self.state()
+        self.assertEqual(self.delete(CURRENT_ID)[0], 3)
+        self.assertEqual(self.delete(self.s2)[0], 3)
+        self.assertEqual(self.state(), before)
+
+    def test_io_error_rolls_back(self):
+        before = self.state()
+        real = os.replace
+        seen = {"n": 0}
+
+        def flaky(src, dst):
+            if "trash" in str(dst):
+                seen["n"] += 1
+                if seen["n"] == 3:
+                    raise OSError("boom")
+            return real(src, dst)
+
+        with mock.patch.object(os, "replace", flaky):
+            code, _, err = self.delete(self.s1)
+        self.assertEqual(code, 5)
+        self.assertIn("rolled back", err)
+        self.assertEqual(self.state(), before)
+
+    def test_module_never_deletes(self):
+        source = MODULE_PATH.read_text()
+        code_only = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith(("#", '"""')))
+        for forbidden in ("os.remove", "os.unlink", ".unlink(", "rmtree", "os.rmdir", "subprocess"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, code_only)
+
+
+class RestoreTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.s1 = self.add_session(self.src, sid(1))
+        self.add_job(self.src, self.s1)
+        self.before = self.state()
+
+    def test_move_backup_round_trips_byte_identical(self):
+        self.move(self.s1)
+        moved = self.state()
+        self.assertNotEqual(moved, self.before)
+        backup = self.backups()[0]
+        code, out, _ = self.run_cli("restore", backup)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.state(), self.before)
+        self.assertFalse((self.proj(self.dst) / f"{self.s1}.jsonl").exists())
+        self.assertTrue(any((self.config / "trash").rglob(f"{self.s1}.jsonl")))   # the moved copy is kept in trash
+
+    def test_restore_can_be_undone(self):
+        self.move(self.s1)
+        moved = self.state()
+        self.run_cli("restore", self.backups()[0])
+        undo = self.backups()[-1]
+        self.assertEqual(len(self.backups()), 2)
+        self.assertEqual(self.run_cli("restore", undo)[0], 0)
+        self.assertEqual(self.state(), moved)
+
+    def test_restore_dry_run_writes_nothing(self):
+        self.move(self.s1)
+        backup = self.backups()[0]
+        before = self.snapshot(dirs=True)
+        code, out, _ = self.run_cli("restore", backup, "--dry-run")
+        self.assertEqual((code, self.snapshot(dirs=True)), (0, before))
+        self.assertIn("Dry run", out)
+        self.assertIn("restore  projects/", out)
+
+    def test_restore_refuses_when_the_session_is_live_or_current(self):
+        self.move(self.s1)
+        backup = self.backups()[0]
+        self.add_live(self.s1, os.getpid())
+        self.assertEqual(self.run_cli("restore", backup)[0], 3)
+
+    def test_restore_errors(self):
+        self.assertEqual(self.run_cli("restore", self.tmp / "missing.tar.gz")[0], 4)
+        junk = self.tmp / "junk.tar.gz"
+        junk.write_bytes(b"not a tarball")
+        self.assertEqual(self.run_cli("restore", junk)[0], 2)
+        other = self.tmp / "other.tar.gz"
+        with tarfile.open(other, "w:gz") as tar:
+            body = json.dumps({"version": 1, "config": "/somewhere/else", "files": [], "created": []}).encode()
+            info = tarfile.TarInfo("MANIFEST.json")
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+        code, _, err = self.run_cli("restore", other)
+        self.assertEqual(code, 2)
+        self.assertIn("config dir", err)
+
+    def test_restore_rejects_paths_that_escape_the_config_dir(self):
+        evil = self.tmp / "evil.tar.gz"
+        body = json.dumps({"version": 1, "config": str(self.config), "files": ["../outside.txt"],
+                           "created": [], "sessions": []}).encode()
+        with tarfile.open(evil, "w:gz") as tar:
+            info = tarfile.TarInfo("MANIFEST.json")
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+            payload = b"pwned"
+            member = tarfile.TarInfo("files/../outside.txt")
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+        code, _, err = self.run_cli("restore", evil)
+        self.assertEqual(code, 2)
+        self.assertFalse((self.tmp / "outside.txt").exists())
+
+    def test_backup_file_is_private_and_named_with_local_time_and_offset(self):
+        self.move(self.s1)
+        backup = self.backups()[0]
+        self.assertRegex(backup.name, r"^sessions-\d{8}-\d{6}[+-]\d{4}\.tar\.gz$")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        manifest = sessions.read_manifest(backup)
+        self.assertEqual((manifest["op"], manifest["sessions"], manifest["config"]),
+                         ("move", [self.s1], str(self.config)))
+        self.assertTrue(all(not name.startswith("/") for name in manifest["files"] + manifest["created"]))
+
+    def test_two_operations_in_one_second_get_distinct_backups(self):
+        self.add_session(self.src, sid(2))
+        with mock.patch.object(sessions, "file_stamp", return_value="20261129-120000+0700"):
+            self.move(self.s1)
+            self.move(sid(2))
+        self.assertEqual(len(self.backups()), 2)
+
+
+class CliProcessTests(Base):
+    def test_exit_codes_and_output_through_a_real_process(self):
+        session = self.add_session(self.src, sid(1))
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.config))
+
+        def run(*argv):
+            return subprocess.run([sys.executable, "-I", str(MODULE_PATH), *map(str, argv)], env=env,
+                                  capture_output=True, text=True, timeout=60)
+
+        listed = run("list", "--dir", self.src)
+        self.assertEqual((listed.returncode, session in listed.stdout), (0, True))
+        self.assertEqual(run("move", session, "--from", self.src, "--to", self.dst, "--dry-run").returncode, 0)
+        self.assertEqual(run("move", "nope", "--from", self.src, "--to", self.dst).returncode, 4)
+        self.assertEqual(run("move", session, "--from", self.src).returncode, 2)
+        done = run("move", session, "--from", self.src, "--to", self.dst)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("restore", done.stdout)
+        self.assertTrue((self.proj(self.dst) / f"{session}.jsonl").exists())
+        self.assertEqual(run().returncode, 2)
+        self.assertEqual(run("--help").returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

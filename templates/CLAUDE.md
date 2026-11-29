@@ -47,8 +47,9 @@ Work is a tree: milestone → program → user story or epic → task → sub-ta
 7. A defect found after acceptance, in production, or in unchanged code becomes a new bug story or epic. An accepted story or epic is never reopened.
 
 ## Machine limits
-Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM. The limits below are guidance derived from those numbers; they keep half the CPU and 4 GB of RAM free so the user never feels lag.
-- At most {{MAX_AGENTS}} subagents at once (enforced by `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` in settings) and at most {{MAX_HEAVY_JOBS}} heavy local jobs at once: builds, test suites, containers, browsers.
+Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM. The heavy-job limit is derived from those numbers and keeps half the CPU and 4 GB of RAM free so the user never feels lag. Subagents run inside Claude Code and cost tokens; only the commands they run use local CPU, so their cap does not depend on the machine.
+- At most {{MAX_AGENTS}} subagents at once (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` in settings; Claude Code refuses a spawn above it) and at most {{MAX_HEAVY_JOBS}} heavy local jobs at once: builds, test suites, containers, browsers.
+- When the user asks for N agents, spawn all N in one message. Above the cap, run them in waves of the cap and say so. Never spawn fewer without saying why first. Heavy jobs from all agents together count against the heavy-job cap: give each brief its share, or sequence the heavy runs.
 - Run heavy jobs at low priority (`nice -n 10` on Linux and macOS) with capped parallelism (`-j`, `--workers`, `--maxWorkers`, `-n`), never above {{MAX_HEAVY_JOBS}}.
 - Before a heavy run, check the load. If the 1-minute load average exceeds the core count, or available RAM (`MemAvailable`, the `available` column of `free -m`, not `free`) is below 20% of total, wait or lower the parallelism instead of adding work.
 - End-to-end tests measure available CPU and RAM first, size their workers to fit, watch usage during the run, and report the peak CPU and RAM.

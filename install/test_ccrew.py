@@ -1,0 +1,280 @@
+"""Tests for ccrew, the command that shows and switches claude-crew's permission mode (E1).
+
+Run from the repository root: python3 -m unittest discover -s install -p 'test_ccrew.py'
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+GUARD_DIR = Path(__file__).resolve().parent / "guard"
+SCRATCH = Path(__file__).resolve().parent.parent / ".cache" / "test-ccrew"
+
+
+def load(name: str):
+    sys.path.insert(0, str(GUARD_DIR))
+    spec = importlib.util.spec_from_file_location(name, GUARD_DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ccrew = load("ccrew")
+GIT = shutil.which("git")
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(dir=SCRATCH))
+        self.config = self.tmp / "config"
+        self.proj = self.tmp / "proj"
+        self.config.mkdir()
+        self.proj.mkdir()
+        env = {"CLAUDE_CONFIG_DIR": str(self.config), "HOME": str(self.tmp / "home")}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        cwd = os.getcwd()
+        os.chdir(self.proj)
+        self.addCleanup(os.chdir, cwd)
+        version = mock.patch.object(ccrew, "claude_version", return_value=(2, 1, 332))
+        version.start()
+        self.addCleanup(version.stop)
+        if GIT:  # the scratch folder sits inside this repository: give the project its own work tree
+            subprocess.run([GIT, "init", "-q", str(self.proj)], check=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_ccrew(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = ccrew.main(list(argv))
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def git_init(self):
+        if not GIT:
+            self.skipTest("git not installed")
+
+    def register_guard(self, where: str = "project", on_failure: str = "block", script=None):
+        script = script or (self.proj / ".claude/claude-crew/crew_guard.py")
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("# guard\n")
+        hook = {"type": "command", "command": f'python3 "{script}"', "timeout": 10, "onFailure": on_failure}
+        path = (self.proj / ".claude/settings.json") if where == "project" else (self.config / "settings.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}}))
+
+
+class Mode(Base):
+    def test_default_is_strict_without_any_file(self):
+        code, out, _ = self.run_ccrew("mode")
+        self.assertEqual(code, 0)
+        self.assertIn("Mode: strict (no mode file, so the default)", out)
+
+    def test_set_local_writes_the_file_and_wins_over_global(self):
+        code, out, _ = self.run_ccrew("mode", "yolo", "--global")
+        self.assertEqual(json.loads((self.config / "claude-crew/mode.json").read_text())["mode"], "yolo")
+        code, out, _ = self.run_ccrew("mode", "strict", "--local")
+        self.assertEqual(code, 0)
+        data = json.loads((self.proj / ".claude/claude-crew.local.json").read_text())
+        self.assertEqual((data["mode"], data["set_by"]), ("strict", "ccrew"))
+        self.assertRegex(data["set_at"], r"[+-]\d{2}:\d{2}$")  # local time with its offset
+        code, out, _ = self.run_ccrew("mode")
+        self.assertIn("Mode: strict (this project", out)
+
+    def test_setting_global_under_a_local_mode_says_which_one_applies(self):
+        self.run_ccrew("mode", "ask", "--local")
+        code, out, _ = self.run_ccrew("mode", "yolo", "--global")
+        self.assertEqual(code, 0)
+        self.assertIn("This project still uses ask", out)
+        self.assertIn("Other projects without a local mode use yolo.", out)
+
+    def test_local_beats_global_in_both_directions(self):
+        for local, global_, expected in (("yolo", "strict", "yolo"), ("strict", "yolo", "strict"), ("ask", "yolo", "ask")):
+            with self.subTest(local=local, global_=global_):
+                self.run_ccrew("mode", global_, "--global")
+                self.run_ccrew("mode", local, "--local")
+                code, out, _ = self.run_ccrew("mode")
+                self.assertIn(f"Mode: {expected} (this project", out)
+
+    def test_scope_is_required_and_exclusive(self):
+        for argv in (("mode", "ask"), ("mode", "ask", "--local", "--global"), ("mode", "--local")):
+            with self.subTest(argv=argv):
+                code, _, err = self.run_ccrew(*argv)
+                self.assertEqual(code, 2)
+                self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+
+    def test_unknown_mode_is_refused(self):
+        code, _, _ = self.run_ccrew("mode", "permissive", "--local")
+        self.assertEqual(code, 2)
+
+    def test_local_file_is_excluded_from_git_once(self):
+        self.git_init()
+        self.run_ccrew("mode", "ask", "--local")
+        self.run_ccrew("mode", "yolo", "--local")
+        exclude = (self.proj / ".git/info/exclude").read_text()
+        self.assertEqual(exclude.count(".claude/claude-crew.local.json"), 1)
+        ignored = subprocess.run([GIT, "-C", str(self.proj), "check-ignore", "-q", ".claude/claude-crew.local.json"])
+        self.assertEqual(ignored.returncode, 0)
+
+    def test_project_root_is_the_git_top_level(self):
+        self.git_init()
+        sub = self.proj / "a/b"
+        sub.mkdir(parents=True)
+        os.chdir(sub)
+        self.run_ccrew("mode", "ask", "--local")
+        self.assertTrue((self.proj / ".claude/claude-crew.local.json").is_file())
+        self.assertFalse((sub / ".claude").exists())
+
+    def test_warns_when_the_guard_is_not_registered(self):
+        code, out, _ = self.run_ccrew("mode", "ask", "--local")
+        self.assertIn("WARNING: crew-guard is not registered", out)
+        self.register_guard()
+        code, out, _ = self.run_ccrew("mode", "ask", "--local")
+        self.assertNotIn("WARNING", out)
+
+    def test_lists_the_users_own_deny_and_ask_rules(self):
+        (self.config / "settings.json").write_text(json.dumps({"permissions": {"deny": ["Bash(curl *)"], "ask": ["Bash(make deploy)"], "allow": ["Bash(ls)"]}}))
+        code, out, _ = self.run_ccrew("mode", "yolo", "--local")
+        self.assertIn("still apply in every mode", out)
+        self.assertIn("deny  Bash(curl *)", out)
+        self.assertIn("ask   Bash(make deploy)", out)
+        self.assertNotIn("Bash(ls)", out)
+
+    def test_corrupt_local_file_reports_strict_with_a_warning(self):
+        path = self.proj / ".claude/claude-crew.local.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("{not json")
+        self.run_ccrew("mode", "yolo", "--global")
+        code, out, _ = self.run_ccrew("mode")
+        self.assertIn("Mode: strict (this project", out)
+        self.assertIn("Warning:", out)
+
+
+class Detect(Base):
+    def make_bin(self, *names):
+        folder = self.tmp / "bin"
+        folder.mkdir(exist_ok=True)
+        for name in names:
+            tool = folder / name
+            tool.write_text("#!/bin/sh\n")
+            tool.chmod(0o755)
+        return folder
+
+    def test_finds_catalog_clis_on_path_only(self):
+        folder = self.make_bin("kubectl", "gcloud", "op", "vault", "not-a-cli")
+        with mock.patch.dict(os.environ, {"PATH": str(folder)}):
+            code, out, _ = self.run_ccrew("detect", "--json")
+        data = json.loads(out)
+        self.assertEqual({k: [h["program"] for h in v] for k, v in data.items()},
+                         {"kubectl": ["kubectl"], "gcloud": ["gcloud"], "op": ["op"], "vault": ["vault"]})
+
+    def test_nothing_found(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")}):
+            code, out, _ = self.run_ccrew("detect", "--json")
+        self.assertEqual(json.loads(out), {})
+
+
+class Doctor(Base):
+    def test_fails_when_the_guard_is_not_registered(self):
+        code, out, _ = self.run_ccrew("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL crew-guard is not registered", out)
+
+    def test_passes_when_registered_fail_closed(self):
+        self.register_guard()
+        code, out, _ = self.run_ccrew("doctor")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok   classifies `kubectl delete pod x` as destroy", out)
+
+    def test_fails_without_on_failure_block(self):
+        self.register_guard(on_failure="continue")
+        code, out, _ = self.run_ccrew("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("lacks onFailure", out)
+
+    def test_fails_when_the_hook_points_to_a_missing_file(self):
+        self.register_guard()
+        (self.proj / ".claude/claude-crew/crew_guard.py").unlink()
+        code, out, _ = self.run_ccrew("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("points to a missing file", out)
+
+    def test_old_claude_code_is_reported(self):
+        self.register_guard()
+        with mock.patch.object(ccrew, "claude_version", return_value=(2, 1, 294)):
+            code, out, _ = self.run_ccrew("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("older than 2.1.295", out)
+
+
+class Sessions(Base):
+    def make_session(self, sid: str):
+        enc = "".join(ch if ch.isalnum() else "-" for ch in str(self.proj))
+        folder = self.config / "projects" / enc
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "cwd": str(self.proj), "sessionId": sid,
+                                                         "message": {"role": "user", "content": "hello"}}) + "\n")
+        return folder / f"{sid}.jsonl"
+
+    def test_pass_through_lists_sessions(self):
+        self.make_session("11111111-1111-1111-1111-111111111111")
+        code, out, _ = self.run_ccrew("sessions", "list", "--dir", str(self.proj))
+        self.assertEqual(code, 0)
+        self.assertIn("11111111-1111-1111-1111-111111111111", out)
+
+    def test_delete_keeps_a_backup_and_purge_keeps_nothing(self):
+        sid1, sid2 = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+        first, second = self.make_session(sid1), self.make_session(sid2)
+        code, out, _ = self.run_ccrew("sessions", "delete", sid1, "--from", str(self.proj))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(first.exists())
+        self.assertTrue(any((self.config / "trash").rglob(f"{sid1}.jsonl")))
+        self.assertTrue(any((self.config / "backups").glob("sessions-*.tar.gz")))
+        backups_before = set((self.config / "backups").glob("sessions-*.tar.gz"))
+        code, out, _ = self.run_ccrew("sessions", "delete", sid2, "--from", str(self.proj), "--purge")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(second.exists())
+        self.assertFalse(any((self.config / "trash").rglob(f"{sid2}.jsonl")))
+        self.assertEqual(set((self.config / "backups").glob("sessions-*.tar.gz")), backups_before)
+
+    def test_purge_only_with_a_real_delete(self):
+        for argv in (("sessions", "move", "x", "--from", "a", "--to", "b", "--purge"),
+                     ("sessions", "delete", "x", "--from", "a", "--dry-run", "--purge")):
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_ccrew(*argv)
+                self.assertEqual(code, 2)
+
+
+class Shim(Base):
+    def test_writes_an_executable_shim_and_refuses_a_foreign_file(self):
+        folder = self.tmp / "bin"
+        code, out, _ = self.run_ccrew("install-shim", "--bin", str(folder))
+        self.assertEqual(code, 0)
+        shim = folder / "ccrew"
+        self.assertTrue(os.access(shim, os.X_OK))
+        self.assertIn(ccrew.SHIM_MARK, shim.read_text())
+        code, out, _ = self.run_ccrew("install-shim", "--bin", str(folder))  # its own shim: rewritten
+        self.assertEqual(code, 0)
+        shim.write_text("#!/bin/sh\necho mine\n")
+        code, _, err = self.run_ccrew("install-shim", "--bin", str(folder))
+        self.assertEqual(code, 1)
+        self.assertEqual(shim.read_text(), "#!/bin/sh\necho mine\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

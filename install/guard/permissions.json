@@ -1,0 +1,5432 @@
+{
+ "version": 1,
+ "about": "crew-guard catalog. Each rule is [class, verb phrase, optional conditions]. A phrase is space-separated words (globs allowed; empty = the program itself). Conditions are any-of: '-x' or '--long' flags (globs allowed), 'arg:<glob>' for a positional word after the phrase, 'opt:<flag>[,<flag>]=<glob>' for a flag value, 'nopos' when no positional word follows the phrase. 'unknown_verb' is the class when no rule matches. Classes: read, unknown, change, destroy, secret, sql.",
+ "clis": {
+  "git": {
+   "programs": [
+    "git"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "destroy",
+     "branch",
+     [
+      "-d",
+      "-D",
+      "--delete",
+      "-f",
+      "--force"
+     ]
+    ],
+    [
+     "secret",
+     "credential fill"
+    ],
+    [
+     "secret",
+     "credential-*"
+    ],
+    [
+     "secret",
+     "credential"
+    ],
+    [
+     "destroy",
+     "clean",
+     [
+      "!-n",
+      "!--dry-run"
+     ]
+    ],
+    [
+     "read",
+     "clean"
+    ],
+    [
+     "read",
+     "branch"
+    ],
+    [
+     "destroy",
+     "tag",
+     [
+      "-d",
+      "--delete"
+     ]
+    ],
+    [
+     "read",
+     "tag"
+    ],
+    [
+     "unknown",
+     "stash"
+    ],
+    [
+     "destroy",
+     "push",
+     [
+      "--force",
+      "-f",
+      "--force-with-lease*",
+      "--force-if-includes",
+      "--delete",
+      "-d",
+      "--mirror",
+      "--prune",
+      "arg:+*",
+      "arg::*"
+     ]
+    ],
+    [
+     "change",
+     "push"
+    ],
+    [
+     "destroy",
+     "reset",
+     [
+      "--hard",
+      "--merge",
+      "--keep"
+     ]
+    ],
+    [
+     "destroy",
+     "stash drop"
+    ],
+    [
+     "destroy",
+     "stash clear"
+    ],
+    [
+     "read",
+     "stash list"
+    ],
+    [
+     "read",
+     "stash show"
+    ],
+    [
+     "destroy",
+     "reflog expire"
+    ],
+    [
+     "destroy",
+     "reflog delete"
+    ],
+    [
+     "destroy",
+     "filter-branch"
+    ],
+    [
+     "destroy",
+     "filter-repo"
+    ],
+    [
+     "destroy",
+     "update-ref",
+     [
+      "-d"
+     ]
+    ],
+    [
+     "destroy",
+     "worktree remove"
+    ],
+    [
+     "destroy",
+     "worktree prune"
+    ],
+    [
+     "read",
+     "config",
+     [
+      "--get",
+      "--get-all",
+      "--get-regexp",
+      "--list",
+      "-l",
+      "--show-origin"
+     ]
+    ],
+    [
+     "read",
+     "remote",
+     [
+      "nopos",
+      "-v",
+      "--verbose"
+     ]
+    ],
+    [
+     "read",
+     "remote show"
+    ],
+    [
+     "read",
+     "remote get-url"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "log"
+    ],
+    [
+     "read",
+     "diff"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "blame"
+    ],
+    [
+     "read",
+     "fetch"
+    ],
+    [
+     "read",
+     "rev-parse"
+    ],
+    [
+     "read",
+     "ls-files"
+    ],
+    [
+     "read",
+     "ls-tree"
+    ],
+    [
+     "read",
+     "ls-remote"
+    ],
+    [
+     "read",
+     "describe"
+    ],
+    [
+     "read",
+     "shortlog"
+    ],
+    [
+     "read",
+     "grep"
+    ],
+    [
+     "read",
+     "cat-file"
+    ],
+    [
+     "read",
+     "rev-list"
+    ],
+    [
+     "read",
+     "for-each-ref"
+    ],
+    [
+     "read",
+     "show-ref"
+    ],
+    [
+     "read",
+     "whatchanged"
+    ],
+    [
+     "read",
+     "reflog"
+    ],
+    [
+     "read",
+     "worktree list"
+    ],
+    [
+     "read",
+     "submodule status"
+    ],
+    [
+     "read",
+     "check-ignore"
+    ],
+    [
+     "read",
+     "merge-base"
+    ],
+    [
+     "read",
+     "name-rev"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "help"
+    ]
+   ],
+   "value_flags": [
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--config-env"
+   ],
+   "verb_at_start": true
+  },
+  "kubectl": {
+   "programs": [
+    "kubectl",
+    "oc"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "get *secret*",
+     [
+      "-o",
+      "--output*",
+      "--template*",
+      "--show-managed-fields"
+     ]
+    ],
+    [
+     "secret",
+     "get",
+     [
+      "opt:--raw=*secret*"
+     ]
+    ],
+    [
+     "secret",
+     "create token"
+    ],
+    [
+     "secret",
+     "config view",
+     [
+      "--raw",
+      "--flatten"
+     ]
+    ],
+    [
+     "secret",
+     "get secret*",
+     [
+      "-o",
+      "--output*"
+     ]
+    ],
+    [
+     "secret",
+     "config view",
+     [
+      "--raw"
+     ]
+    ],
+    [
+     "secret",
+     "create token"
+    ],
+    [
+     "read",
+     "get"
+    ],
+    [
+     "read",
+     "describe"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "top"
+    ],
+    [
+     "read",
+     "explain"
+    ],
+    [
+     "read",
+     "api-resources"
+    ],
+    [
+     "read",
+     "api-versions"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "cluster-info"
+    ],
+    [
+     "read",
+     "auth can-i"
+    ],
+    [
+     "read",
+     "auth whoami"
+    ],
+    [
+     "read",
+     "config view"
+    ],
+    [
+     "read",
+     "config get-*"
+    ],
+    [
+     "read",
+     "config current-context"
+    ],
+    [
+     "read",
+     "diff"
+    ],
+    [
+     "read",
+     "events"
+    ],
+    [
+     "read",
+     "wait"
+    ],
+    [
+     "read",
+     "rollout status"
+    ],
+    [
+     "read",
+     "rollout history"
+    ],
+    [
+     "read",
+     "completion"
+    ],
+    [
+     "read",
+     "plugin list"
+    ],
+    [
+     "change",
+     "apply"
+    ],
+    [
+     "change",
+     "create"
+    ],
+    [
+     "change",
+     "edit"
+    ],
+    [
+     "change",
+     "patch"
+    ],
+    [
+     "change",
+     "replace"
+    ],
+    [
+     "change",
+     "scale"
+    ],
+    [
+     "change",
+     "set"
+    ],
+    [
+     "change",
+     "label"
+    ],
+    [
+     "change",
+     "annotate"
+    ],
+    [
+     "change",
+     "rollout"
+    ],
+    [
+     "change",
+     "expose"
+    ],
+    [
+     "change",
+     "autoscale"
+    ],
+    [
+     "change",
+     "cordon"
+    ],
+    [
+     "change",
+     "uncordon"
+    ],
+    [
+     "change",
+     "taint"
+    ],
+    [
+     "change",
+     "run"
+    ],
+    [
+     "change",
+     "exec"
+    ],
+    [
+     "change",
+     "cp"
+    ],
+    [
+     "change",
+     "attach"
+    ],
+    [
+     "change",
+     "port-forward"
+    ],
+    [
+     "change",
+     "proxy"
+    ],
+    [
+     "change",
+     "debug"
+    ],
+    [
+     "change",
+     "config use-context"
+    ],
+    [
+     "change",
+     "config set*"
+    ],
+    [
+     "change",
+     "certificate"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "drain"
+    ],
+    [
+     "destroy",
+     "config delete-*"
+    ],
+    [
+     "destroy",
+     "config unset"
+    ]
+   ],
+   "value_flags": [
+    "-n",
+    "--namespace",
+    "--context",
+    "--cluster",
+    "--user",
+    "-s",
+    "--server",
+    "--kubeconfig",
+    "-l",
+    "--selector",
+    "-o",
+    "--output",
+    "-f",
+    "--filename",
+    "-c",
+    "--container",
+    "--field-selector",
+    "--sort-by",
+    "--as",
+    "--as-group",
+    "--token",
+    "--request-timeout",
+    "-L",
+    "--label-columns",
+    "--template",
+    "-k",
+    "--kustomize",
+    "--since",
+    "--tail"
+   ],
+   "verb_at_start": true
+  },
+  "kubectx": {
+   "programs": [
+    "kubectx",
+    "kubens"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "read",
+     "",
+     [
+      "nopos",
+      "-c",
+      "--current"
+     ]
+    ],
+    [
+     "destroy",
+     "",
+     [
+      "-d"
+     ]
+    ]
+   ]
+  },
+  "kustomize": {
+   "programs": [
+    "kustomize"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "read",
+     "build"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "cfg"
+    ],
+    [
+     "change",
+     "edit"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "helm": {
+   "programs": [
+    "helm"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "get"
+    ],
+    [
+     "read",
+     "history"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "search"
+    ],
+    [
+     "read",
+     "template"
+    ],
+    [
+     "read",
+     "lint"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "repo list"
+    ],
+    [
+     "read",
+     "dependency list"
+    ],
+    [
+     "read",
+     "env"
+    ],
+    [
+     "read",
+     "plugin list"
+    ],
+    [
+     "read",
+     "verify"
+    ],
+    [
+     "read",
+     "diff"
+    ],
+    [
+     "change",
+     "install"
+    ],
+    [
+     "change",
+     "upgrade"
+    ],
+    [
+     "change",
+     "rollback"
+    ],
+    [
+     "change",
+     "repo add"
+    ],
+    [
+     "change",
+     "repo update"
+    ],
+    [
+     "change",
+     "plugin install"
+    ],
+    [
+     "change",
+     "dependency update"
+    ],
+    [
+     "change",
+     "dependency build"
+    ],
+    [
+     "change",
+     "push"
+    ],
+    [
+     "change",
+     "registry login"
+    ],
+    [
+     "destroy",
+     "uninstall"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "del"
+    ],
+    [
+     "destroy",
+     "un"
+    ],
+    [
+     "destroy",
+     "repo remove"
+    ],
+    [
+     "destroy",
+     "repo rm"
+    ],
+    [
+     "destroy",
+     "plugin uninstall"
+    ]
+   ],
+   "value_flags": [
+    "-n",
+    "--namespace",
+    "--kube-context",
+    "--kubeconfig",
+    "-f",
+    "--values",
+    "-o",
+    "--output",
+    "--version",
+    "--repo",
+    "--set",
+    "--set-string",
+    "--set-file",
+    "--timeout"
+   ],
+   "verb_at_start": true
+  },
+  "gcloud": {
+   "programs": [
+    "gcloud"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "secrets versions access"
+    ],
+    [
+     "secret",
+     "auth print-access-token"
+    ],
+    [
+     "secret",
+     "auth print-identity-token"
+    ],
+    [
+     "secret",
+     "auth application-default print-access-token"
+    ],
+    [
+     "secret",
+     "iam service-accounts keys create"
+    ],
+    [
+     "secret",
+     "sql generate-login-token"
+    ],
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "describe"
+    ],
+    [
+     "read",
+     "get-iam-policy"
+    ],
+    [
+     "read",
+     "info"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "config list"
+    ],
+    [
+     "read",
+     "config get"
+    ],
+    [
+     "read",
+     "config get-value"
+    ],
+    [
+     "read",
+     "config configurations list"
+    ],
+    [
+     "read",
+     "auth list"
+    ],
+    [
+     "read",
+     "logging read"
+    ],
+    [
+     "read",
+     "read"
+    ],
+    [
+     "read",
+     "get-value"
+    ],
+    [
+     "read",
+     "get-*"
+    ],
+    [
+     "read",
+     "tail"
+    ],
+    [
+     "read",
+     "search-all-resources"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "topic"
+    ],
+    [
+     "read",
+     "components list"
+    ],
+    [
+     "change",
+     "create"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "set-*"
+    ],
+    [
+     "change",
+     "add-*"
+    ],
+    [
+     "change",
+     "remove-*"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "patch"
+    ],
+    [
+     "change",
+     "import"
+    ],
+    [
+     "change",
+     "export"
+    ],
+    [
+     "change",
+     "resize"
+    ],
+    [
+     "change",
+     "start"
+    ],
+    [
+     "change",
+     "stop"
+    ],
+    [
+     "change",
+     "reset"
+    ],
+    [
+     "change",
+     "restart"
+    ],
+    [
+     "change",
+     "enable"
+    ],
+    [
+     "change",
+     "disable"
+    ],
+    [
+     "change",
+     "config set"
+    ],
+    [
+     "change",
+     "config unset"
+    ],
+    [
+     "change",
+     "get-credentials"
+    ],
+    [
+     "change",
+     "ssh"
+    ],
+    [
+     "change",
+     "scp"
+    ],
+    [
+     "change",
+     "submit"
+    ],
+    [
+     "change",
+     "login"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "purge"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ]
+   ],
+   "value_flags": [
+    "--project",
+    "--zone",
+    "--region",
+    "--format",
+    "--account",
+    "--configuration",
+    "--filter",
+    "--verbosity",
+    "--impersonate-service-account",
+    "--billing-project",
+    "--location",
+    "--limit",
+    "--sort-by",
+    "--flags-file"
+   ]
+  },
+  "gsutil": {
+   "programs": [
+    "gsutil"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "cat"
+    ],
+    [
+     "read",
+     "du"
+    ],
+    [
+     "read",
+     "stat"
+    ],
+    [
+     "read",
+     "hash"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "iam get"
+    ],
+    [
+     "read",
+     "acl get"
+    ],
+    [
+     "destroy",
+     "rsync",
+     [
+      "-d",
+      "--delete-unmatched-destination-objects"
+     ]
+    ],
+    [
+     "change",
+     "rsync"
+    ],
+    [
+     "change",
+     "cp"
+    ],
+    [
+     "change",
+     "mv"
+    ],
+    [
+     "change",
+     "mb"
+    ],
+    [
+     "change",
+     "iam ch"
+    ],
+    [
+     "change",
+     "iam set"
+    ],
+    [
+     "change",
+     "acl ch"
+    ],
+    [
+     "change",
+     "acl set"
+    ],
+    [
+     "change",
+     "setmeta"
+    ],
+    [
+     "change",
+     "compose"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "rb"
+    ]
+   ]
+  },
+  "gcloud-storage": {
+   "programs": [
+    "gcloud-storage"
+   ],
+   "unknown_verb": "change",
+   "rules": []
+  },
+  "bq": {
+   "programs": [
+    "bq"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "sql",
+     "query"
+    ],
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "head"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "wait"
+    ],
+    [
+     "change",
+     "mk"
+    ],
+    [
+     "change",
+     "load"
+    ],
+    [
+     "change",
+     "insert"
+    ],
+    [
+     "change",
+     "cp"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "extract"
+    ],
+    [
+     "change",
+     "set-iam-policy"
+    ],
+    [
+     "change",
+     "add-iam-policy-binding"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "cancel"
+    ]
+   ]
+  },
+  "aws": {
+   "programs": [
+    "aws"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "codeartifact get-authorization-token"
+    ],
+    [
+     "secret",
+     "eks get-token"
+    ],
+    [
+     "secret",
+     "sso get-role-credentials"
+    ],
+    [
+     "secret",
+     "ecr-public get-login-password"
+    ],
+    [
+     "secret",
+     "rds generate-db-auth-token"
+    ],
+    [
+     "secret",
+     "secretsmanager get-*"
+    ],
+    [
+     "secret",
+     "secretsmanager get-secret-value"
+    ],
+    [
+     "secret",
+     "secretsmanager batch-get-secret-value"
+    ],
+    [
+     "secret",
+     "ssm get-parameter*",
+     [
+      "--with-decryption"
+     ]
+    ],
+    [
+     "secret",
+     "sts get-session-token"
+    ],
+    [
+     "secret",
+     "sts assume-role*"
+    ],
+    [
+     "secret",
+     "sts get-federation-token"
+    ],
+    [
+     "secret",
+     "configure get",
+     [
+      "arg:*secret*",
+      "arg:*token*"
+     ]
+    ],
+    [
+     "secret",
+     "configure export-credentials"
+    ],
+    [
+     "secret",
+     "ecr get-login-password"
+    ],
+    [
+     "secret",
+     "ecr get-authorization-token"
+    ],
+    [
+     "secret",
+     "iam create-access-key"
+    ],
+    [
+     "secret",
+     "kms decrypt"
+    ],
+    [
+     "read",
+     "s3 ls"
+    ],
+    [
+     "read",
+     "s3 presign"
+    ],
+    [
+     "destroy",
+     "s3 rm"
+    ],
+    [
+     "destroy",
+     "s3 rb"
+    ],
+    [
+     "destroy",
+     "s3 sync",
+     [
+      "--delete"
+     ]
+    ],
+    [
+     "change",
+     "s3 cp"
+    ],
+    [
+     "change",
+     "s3 mv"
+    ],
+    [
+     "change",
+     "s3 sync"
+    ],
+    [
+     "change",
+     "s3 mb"
+    ],
+    [
+     "change",
+     "s3 website"
+    ],
+    [
+     "read",
+     "configure list"
+    ],
+    [
+     "read",
+     "configure list-profiles"
+    ],
+    [
+     "change",
+     "configure set"
+    ],
+    [
+     "change",
+     "configure"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "describe-*"
+    ],
+    [
+     "read",
+     "list-*"
+    ],
+    [
+     "read",
+     "get-*"
+    ],
+    [
+     "read",
+     "head-*"
+    ],
+    [
+     "read",
+     "lookup-*"
+    ],
+    [
+     "read",
+     "search-*"
+    ],
+    [
+     "read",
+     "batch-get-*"
+    ],
+    [
+     "read",
+     "scan"
+    ],
+    [
+     "read",
+     "query"
+    ],
+    [
+     "read",
+     "filter-log-events"
+    ],
+    [
+     "read",
+     "tail"
+    ],
+    [
+     "read",
+     "wait"
+    ],
+    [
+     "read",
+     "simulate-*"
+    ],
+    [
+     "read",
+     "test-*"
+    ],
+    [
+     "read",
+     "validate-*"
+    ],
+    [
+     "read",
+     "estimate-*"
+    ],
+    [
+     "read",
+     "preview-*"
+    ],
+    [
+     "read",
+     "check-*"
+    ],
+    [
+     "change",
+     "create-*"
+    ],
+    [
+     "change",
+     "put-*"
+    ],
+    [
+     "change",
+     "update-*"
+    ],
+    [
+     "change",
+     "modify-*"
+    ],
+    [
+     "change",
+     "attach-*"
+    ],
+    [
+     "change",
+     "associate-*"
+    ],
+    [
+     "change",
+     "start-*"
+    ],
+    [
+     "change",
+     "stop-*"
+    ],
+    [
+     "change",
+     "run-*"
+    ],
+    [
+     "change",
+     "invoke*"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "register-*"
+    ],
+    [
+     "change",
+     "tag-*"
+    ],
+    [
+     "change",
+     "untag-*"
+    ],
+    [
+     "change",
+     "set-*"
+    ],
+    [
+     "change",
+     "add-*"
+    ],
+    [
+     "change",
+     "enable-*"
+    ],
+    [
+     "change",
+     "disable-*"
+    ],
+    [
+     "change",
+     "reboot-*"
+    ],
+    [
+     "change",
+     "import-*"
+    ],
+    [
+     "change",
+     "send-*"
+    ],
+    [
+     "change",
+     "publish"
+    ],
+    [
+     "change",
+     "copy-*"
+    ],
+    [
+     "change",
+     "restore-*"
+    ],
+    [
+     "change",
+     "authorize-*"
+    ],
+    [
+     "change",
+     "revoke-*"
+    ],
+    [
+     "change",
+     "replace-*"
+    ],
+    [
+     "change",
+     "upload-*"
+    ],
+    [
+     "change",
+     "execute-*"
+    ],
+    [
+     "change",
+     "batch-write-*"
+    ],
+    [
+     "change",
+     "reset-*"
+    ],
+    [
+     "change",
+     "rotate-*"
+    ],
+    [
+     "destroy",
+     "delete-*"
+    ],
+    [
+     "destroy",
+     "terminate-*"
+    ],
+    [
+     "destroy",
+     "remove-*"
+    ],
+    [
+     "destroy",
+     "detach-*"
+    ],
+    [
+     "destroy",
+     "deregister-*"
+    ],
+    [
+     "destroy",
+     "disassociate-*"
+    ],
+    [
+     "destroy",
+     "purge-*"
+    ],
+    [
+     "destroy",
+     "cancel-*"
+    ],
+    [
+     "destroy",
+     "schedule-key-deletion"
+    ],
+    [
+     "destroy",
+     "release-*"
+    ],
+    [
+     "destroy",
+     "batch-delete-*"
+    ]
+   ],
+   "value_flags": [
+    "--region",
+    "--profile",
+    "--output",
+    "--query",
+    "--endpoint-url",
+    "--cli-input-json",
+    "--color",
+    "--ca-bundle"
+   ]
+  },
+  "az": {
+   "programs": [
+    "az"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "keyvault secret show"
+    ],
+    [
+     "secret",
+     "keyvault secret download"
+    ],
+    [
+     "secret",
+     "account get-access-token"
+    ],
+    [
+     "secret",
+     "storage account keys list"
+    ],
+    [
+     "secret",
+     "* list-keys"
+    ],
+    [
+     "secret",
+     "* credential show"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "account show"
+    ],
+    [
+     "read",
+     "find"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "get-*"
+    ],
+    [
+     "read",
+     "wait"
+    ],
+    [
+     "read",
+     "query"
+    ],
+    [
+     "read",
+     "exists"
+    ],
+    [
+     "read",
+     "check-*"
+    ],
+    [
+     "change",
+     "create"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "set"
+    ],
+    [
+     "change",
+     "add"
+    ],
+    [
+     "change",
+     "start"
+    ],
+    [
+     "change",
+     "stop"
+    ],
+    [
+     "change",
+     "restart"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "import"
+    ],
+    [
+     "change",
+     "login"
+    ],
+    [
+     "change",
+     "assign"
+    ],
+    [
+     "change",
+     "invoke"
+    ],
+    [
+     "change",
+     "run-command"
+    ],
+    [
+     "change",
+     "ssh"
+    ],
+    [
+     "change",
+     "scale"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "purge"
+    ],
+    [
+     "destroy",
+     "remove"
+    ],
+    [
+     "destroy",
+     "deallocate"
+    ]
+   ],
+   "value_flags": [
+    "-g",
+    "--resource-group",
+    "-n",
+    "--name",
+    "--subscription",
+    "-o",
+    "--output",
+    "--query",
+    "-l",
+    "--location"
+   ]
+  },
+  "doctl": {
+   "programs": [
+    "doctl"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "registry docker-config"
+    ],
+    [
+     "secret",
+     "kubernetes cluster kubeconfig show"
+    ],
+    [
+     "read",
+     "get"
+    ],
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "account"
+    ],
+    [
+     "read",
+     "balance"
+    ],
+    [
+     "change",
+     "create"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "ssh"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "d"
+    ]
+   ]
+  },
+  "terraform": {
+   "programs": [
+    "terraform",
+    "tofu",
+    "terragrunt"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "state pull"
+    ],
+    [
+     "secret",
+     "output",
+     [
+      "arg:*"
+     ]
+    ],
+    [
+     "secret",
+     "show",
+     [
+      "-json"
+     ]
+    ],
+    [
+     "secret",
+     "output",
+     [
+      "-raw",
+      "-json"
+     ]
+    ],
+    [
+     "destroy",
+     "apply",
+     [
+      "-destroy"
+     ]
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "state rm"
+    ],
+    [
+     "destroy",
+     "workspace delete"
+    ],
+    [
+     "destroy",
+     "force-unlock"
+    ],
+    [
+     "read",
+     "plan"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "validate"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "output"
+    ],
+    [
+     "read",
+     "state list"
+    ],
+    [
+     "read",
+     "state show"
+    ],
+    [
+     "read",
+     "state pull"
+    ],
+    [
+     "read",
+     "providers"
+    ],
+    [
+     "read",
+     "graph"
+    ],
+    [
+     "read",
+     "fmt",
+     [
+      "-check",
+      "-diff"
+     ]
+    ],
+    [
+     "read",
+     "workspace list"
+    ],
+    [
+     "read",
+     "workspace show"
+    ],
+    [
+     "read",
+     "console"
+    ],
+    [
+     "unknown",
+     "fmt"
+    ],
+    [
+     "change",
+     "apply"
+    ],
+    [
+     "change",
+     "import"
+    ],
+    [
+     "change",
+     "init"
+    ],
+    [
+     "change",
+     "state mv"
+    ],
+    [
+     "change",
+     "state push"
+    ],
+    [
+     "change",
+     "state replace-provider"
+    ],
+    [
+     "change",
+     "taint"
+    ],
+    [
+     "change",
+     "untaint"
+    ],
+    [
+     "change",
+     "refresh"
+    ],
+    [
+     "change",
+     "workspace new"
+    ],
+    [
+     "change",
+     "workspace select"
+    ],
+    [
+     "change",
+     "login"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "pulumi": {
+   "programs": [
+    "pulumi"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "stack output",
+     [
+      "--show-secrets"
+     ]
+    ],
+    [
+     "secret",
+     "config get"
+    ],
+    [
+     "secret",
+     "config",
+     [
+      "--show-secrets"
+     ]
+    ],
+    [
+     "read",
+     "preview"
+    ],
+    [
+     "read",
+     "stack ls"
+    ],
+    [
+     "read",
+     "stack output"
+    ],
+    [
+     "read",
+     "stack history"
+    ],
+    [
+     "read",
+     "whoami"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "about"
+    ],
+    [
+     "read",
+     "config",
+     [
+      "nopos"
+     ]
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "change",
+     "up"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "import"
+    ],
+    [
+     "change",
+     "refresh"
+    ],
+    [
+     "change",
+     "config set"
+    ],
+    [
+     "change",
+     "stack init"
+    ],
+    [
+     "change",
+     "stack select"
+    ],
+    [
+     "change",
+     "login"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "stack rm"
+    ],
+    [
+     "destroy",
+     "config rm"
+    ],
+    [
+     "destroy",
+     "state delete"
+    ],
+    [
+     "destroy",
+     "cancel"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "vault": {
+   "programs": [
+    "vault"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "token lookup",
+     [
+      "!-accessor"
+     ]
+    ],
+    [
+     "read",
+     "kv metadata get"
+    ],
+    [
+     "destroy",
+     "kv metadata delete"
+    ],
+    [
+     "change",
+     "kv metadata put"
+    ],
+    [
+     "read",
+     "kv list"
+    ],
+    [
+     "secret",
+     "kv get"
+    ],
+    [
+     "change",
+     "kv put"
+    ],
+    [
+     "change",
+     "kv patch"
+    ],
+    [
+     "change",
+     "kv rollback"
+    ],
+    [
+     "change",
+     "kv undelete"
+    ],
+    [
+     "destroy",
+     "kv delete"
+    ],
+    [
+     "destroy",
+     "kv destroy"
+    ],
+    [
+     "secret",
+     "read"
+    ],
+    [
+     "secret",
+     "token create"
+    ],
+    [
+     "secret",
+     "login"
+    ],
+    [
+     "secret",
+     "print token"
+    ],
+    [
+     "secret",
+     "unwrap"
+    ],
+    [
+     "secret",
+     "write",
+     [
+      "arg:*/creds/*",
+      "arg:auth/*/login*"
+     ]
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "secrets list"
+    ],
+    [
+     "read",
+     "auth list"
+    ],
+    [
+     "read",
+     "policy list"
+    ],
+    [
+     "read",
+     "policy read"
+    ],
+    [
+     "read",
+     "token lookup"
+    ],
+    [
+     "read",
+     "token capabilities"
+    ],
+    [
+     "read",
+     "audit list"
+    ],
+    [
+     "read",
+     "path-help"
+    ],
+    [
+     "change",
+     "write"
+    ],
+    [
+     "change",
+     "policy write"
+    ],
+    [
+     "change",
+     "secrets enable"
+    ],
+    [
+     "change",
+     "secrets tune"
+    ],
+    [
+     "change",
+     "secrets move"
+    ],
+    [
+     "change",
+     "auth enable"
+    ],
+    [
+     "change",
+     "auth tune"
+    ],
+    [
+     "change",
+     "token renew"
+    ],
+    [
+     "change",
+     "lease renew"
+    ],
+    [
+     "change",
+     "audit enable"
+    ],
+    [
+     "change",
+     "operator *"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "policy delete"
+    ],
+    [
+     "destroy",
+     "secrets disable"
+    ],
+    [
+     "destroy",
+     "auth disable"
+    ],
+    [
+     "destroy",
+     "token revoke"
+    ],
+    [
+     "destroy",
+     "lease revoke"
+    ],
+    [
+     "destroy",
+     "audit disable"
+    ],
+    [
+     "destroy",
+     "operator seal"
+    ],
+    [
+     "destroy",
+     "operator raft remove-peer"
+    ]
+   ],
+   "value_flags": [
+    "-address",
+    "-namespace",
+    "-format",
+    "-field",
+    "-mount",
+    "-path"
+   ],
+   "verb_at_start": true
+  },
+  "op": {
+   "programs": [
+    "op"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "read"
+    ],
+    [
+     "secret",
+     "item get"
+    ],
+    [
+     "secret",
+     "document get"
+    ],
+    [
+     "secret",
+     "inject"
+    ],
+    [
+     "secret",
+     "run"
+    ],
+    [
+     "secret",
+     "signin"
+    ],
+    [
+     "secret",
+     "item share"
+    ],
+    [
+     "secret",
+     "connect token create"
+    ],
+    [
+     "secret",
+     "service-account create"
+    ],
+    [
+     "read",
+     "whoami"
+    ],
+    [
+     "read",
+     "account list"
+    ],
+    [
+     "read",
+     "account get"
+    ],
+    [
+     "read",
+     "vault list"
+    ],
+    [
+     "read",
+     "vault get"
+    ],
+    [
+     "read",
+     "item list"
+    ],
+    [
+     "read",
+     "document list"
+    ],
+    [
+     "read",
+     "user list"
+    ],
+    [
+     "read",
+     "user get"
+    ],
+    [
+     "read",
+     "group list"
+    ],
+    [
+     "read",
+     "group get"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "item template list"
+    ],
+    [
+     "read",
+     "events-api"
+    ],
+    [
+     "change",
+     "item create"
+    ],
+    [
+     "change",
+     "item edit"
+    ],
+    [
+     "change",
+     "item move"
+    ],
+    [
+     "change",
+     "vault create"
+    ],
+    [
+     "change",
+     "vault edit"
+    ],
+    [
+     "change",
+     "document create"
+    ],
+    [
+     "change",
+     "document edit"
+    ],
+    [
+     "change",
+     "user edit"
+    ],
+    [
+     "change",
+     "user provision"
+    ],
+    [
+     "change",
+     "group create"
+    ],
+    [
+     "change",
+     "vault user grant"
+    ],
+    [
+     "change",
+     "account add"
+    ],
+    [
+     "change",
+     "signout"
+    ],
+    [
+     "destroy",
+     "item delete"
+    ],
+    [
+     "destroy",
+     "vault delete"
+    ],
+    [
+     "destroy",
+     "document delete"
+    ],
+    [
+     "destroy",
+     "user delete"
+    ],
+    [
+     "destroy",
+     "group delete"
+    ],
+    [
+     "destroy",
+     "vault user revoke"
+    ],
+    [
+     "destroy",
+     "user suspend"
+    ],
+    [
+     "destroy",
+     "account forget"
+    ]
+   ],
+   "value_flags": [
+    "--account",
+    "--vault",
+    "--format",
+    "--fields",
+    "--session",
+    "--categories",
+    "--tags"
+   ],
+   "verb_at_start": true
+  },
+  "sops": {
+   "programs": [
+    "sops"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "",
+     [
+      "-d",
+      "--decrypt",
+      "--extract*"
+     ]
+    ],
+    [
+     "secret",
+     "decrypt"
+    ],
+    [
+     "secret",
+     "exec-env"
+    ],
+    [
+     "secret",
+     "exec-file"
+    ],
+    [
+     "change",
+     "",
+     [
+      "-e",
+      "--encrypt"
+     ]
+    ],
+    [
+     "change",
+     "encrypt"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--version",
+      "-v"
+     ]
+    ],
+    [
+     "read",
+     "filestatus"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "docker": {
+   "programs": [
+    "docker",
+    "podman",
+    "nerdctl"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "secret",
+     "compose config",
+     [
+      "!--services",
+      "!--volumes",
+      "!--images",
+      "!--profiles",
+      "!-q",
+      "!--quiet"
+     ]
+    ],
+    [
+     "destroy",
+     "compose down",
+     [
+      "-v",
+      "--volumes",
+      "--rmi"
+     ]
+    ],
+    [
+     "unknown",
+     "compose down"
+    ],
+    [
+     "destroy",
+     "compose rm"
+    ],
+    [
+     "read",
+     "compose ps"
+    ],
+    [
+     "read",
+     "compose logs"
+    ],
+    [
+     "read",
+     "compose config"
+    ],
+    [
+     "read",
+     "compose ls"
+    ],
+    [
+     "read",
+     "compose images"
+    ],
+    [
+     "read",
+     "compose top"
+    ],
+    [
+     "change",
+     "compose push"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "rmi"
+    ],
+    [
+     "destroy",
+     "kill"
+    ],
+    [
+     "destroy",
+     "secret rm"
+    ],
+    [
+     "destroy",
+     "context rm"
+    ],
+    [
+     "read",
+     "ps"
+    ],
+    [
+     "read",
+     "images"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "inspect"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "info"
+    ],
+    [
+     "read",
+     "stats"
+    ],
+    [
+     "read",
+     "top"
+    ],
+    [
+     "read",
+     "history"
+    ],
+    [
+     "read",
+     "diff"
+    ],
+    [
+     "read",
+     "events"
+    ],
+    [
+     "read",
+     "port"
+    ],
+    [
+     "read",
+     "search"
+    ],
+    [
+     "read",
+     "* ls"
+    ],
+    [
+     "read",
+     "* inspect"
+    ],
+    [
+     "read",
+     "context show"
+    ],
+    [
+     "read",
+     "manifest inspect"
+    ],
+    [
+     "read",
+     "buildx imagetools inspect"
+    ],
+    [
+     "change",
+     "push"
+    ],
+    [
+     "change",
+     "login"
+    ],
+    [
+     "change",
+     "logout"
+    ],
+    [
+     "change",
+     "tag"
+    ],
+    [
+     "change",
+     "secret create"
+    ],
+    [
+     "change",
+     "manifest push"
+    ],
+    [
+     "change",
+     "buildx imagetools create"
+    ],
+    [
+     "change",
+     "context use"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "change",
+     "service *"
+    ],
+    [
+     "change",
+     "stack deploy"
+    ],
+    [
+     "destroy",
+     "stack rm"
+    ],
+    [
+     "change",
+     "swarm *"
+    ],
+    [
+     "destroy",
+     "image rm"
+    ],
+    [
+     "destroy",
+     "container rm"
+    ],
+    [
+     "destroy",
+     "volume rm"
+    ],
+    [
+     "destroy",
+     "network rm"
+    ],
+    [
+     "destroy",
+     "secret rm"
+    ],
+    [
+     "destroy",
+     "config rm"
+    ],
+    [
+     "destroy",
+     "plugin rm"
+    ],
+    [
+     "destroy",
+     "node rm"
+    ],
+    [
+     "destroy",
+     "service rm"
+    ],
+    [
+     "destroy",
+     "builder rm"
+    ],
+    [
+     "destroy",
+     "buildx rm"
+    ],
+    [
+     "destroy",
+     "system prune"
+    ],
+    [
+     "destroy",
+     "image prune"
+    ],
+    [
+     "destroy",
+     "container prune"
+    ],
+    [
+     "destroy",
+     "volume prune"
+    ],
+    [
+     "destroy",
+     "network prune"
+    ],
+    [
+     "destroy",
+     "builder prune"
+    ],
+    [
+     "destroy",
+     "buildx prune"
+    ],
+    [
+     "destroy",
+     "image remove"
+    ],
+    [
+     "destroy",
+     "container remove"
+    ]
+   ],
+   "value_flags": [
+    "-H",
+    "--host",
+    "--context",
+    "-c",
+    "--config",
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--env-file",
+    "--profile",
+    "--project-directory",
+    "--log-level",
+    "--ansi"
+   ],
+   "verb_at_start": true
+  },
+  "docker-compose": {
+   "programs": [
+    "docker-compose",
+    "podman-compose"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "secret",
+     "config",
+     [
+      "!--services",
+      "!--volumes",
+      "!--images",
+      "!--profiles",
+      "!-q",
+      "!--quiet"
+     ]
+    ],
+    [
+     "destroy",
+     "down",
+     [
+      "-v",
+      "--volumes",
+      "--rmi"
+     ]
+    ],
+    [
+     "unknown",
+     "down"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "read",
+     "ps"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "config"
+    ],
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "images"
+    ],
+    [
+     "read",
+     "top"
+    ],
+    [
+     "change",
+     "push"
+    ]
+   ],
+   "value_flags": [
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--env-file",
+    "--profile",
+    "--project-directory"
+   ],
+   "verb_at_start": true
+  },
+  "gh": {
+   "programs": [
+    "gh",
+    "glab"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "auth status",
+     [
+      "-t",
+      "--show-token"
+     ]
+    ],
+    [
+     "secret",
+     "auth token"
+    ],
+    [
+     "secret",
+     "auth token"
+    ],
+    [
+     "secret",
+     "variable get"
+    ],
+    [
+     "destroy",
+     "api",
+     [
+      "opt:-X,--method=DELETE"
+     ]
+    ],
+    [
+     "change",
+     "api",
+     [
+      "opt:-X,--method=POST",
+      "opt:-X,--method=PUT",
+      "opt:-X,--method=PATCH",
+      "-f",
+      "-F",
+      "--field",
+      "--raw-field",
+      "--input"
+     ]
+    ],
+    [
+     "read",
+     "api"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "destroy",
+     "repo archive"
+    ],
+    [
+     "destroy",
+     "secret remove"
+    ],
+    [
+     "destroy",
+     "variable delete"
+    ],
+    [
+     "destroy",
+     "release delete-asset"
+    ],
+    [
+     "destroy",
+     "cache delete"
+    ],
+    [
+     "destroy",
+     "run delete"
+    ],
+    [
+     "destroy",
+     "ssh-key delete"
+    ],
+    [
+     "destroy",
+     "gpg-key delete"
+    ],
+    [
+     "destroy",
+     "label delete"
+    ],
+    [
+     "destroy",
+     "extension remove"
+    ],
+    [
+     "read",
+     "* list"
+    ],
+    [
+     "read",
+     "* view"
+    ],
+    [
+     "read",
+     "* status"
+    ],
+    [
+     "read",
+     "* diff"
+    ],
+    [
+     "read",
+     "* checks"
+    ],
+    [
+     "read",
+     "search *"
+    ],
+    [
+     "read",
+     "browse"
+    ],
+    [
+     "read",
+     "auth status"
+    ],
+    [
+     "read",
+     "* ls"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "run watch"
+    ],
+    [
+     "read",
+     "* download"
+    ],
+    [
+     "read",
+     "repo clone"
+    ],
+    [
+     "read",
+     "pr checkout"
+    ],
+    [
+     "read",
+     "mr checkout"
+    ],
+    [
+     "read",
+     "gist clone"
+    ],
+    [
+     "read",
+     "extension list"
+    ],
+    [
+     "read",
+     "config get"
+    ],
+    [
+     "read",
+     "config list"
+    ],
+    [
+     "read",
+     "ruleset check"
+    ]
+   ],
+   "value_flags": [
+    "-R",
+    "--repo",
+    "-X",
+    "--method",
+    "-H",
+    "--header",
+    "-q",
+    "--jq",
+    "-t",
+    "--template",
+    "--hostname",
+    "-L",
+    "--limit",
+    "--json",
+    "-s",
+    "--state",
+    "-l",
+    "--label",
+    "-a",
+    "--assignee",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-T",
+    "--title",
+    "--search",
+    "-S"
+   ],
+   "verb_at_start": true
+  },
+  "npm": {
+   "programs": [
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npx"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "publish"
+    ],
+    [
+     "change",
+     "npm publish"
+    ],
+    [
+     "change",
+     "dist-tag add"
+    ],
+    [
+     "change",
+     "owner add"
+    ],
+    [
+     "change",
+     "access *"
+    ],
+    [
+     "change",
+     "token create"
+    ],
+    [
+     "change",
+     "login"
+    ],
+    [
+     "change",
+     "adduser"
+    ],
+    [
+     "destroy",
+     "unpublish"
+    ],
+    [
+     "destroy",
+     "deprecate"
+    ],
+    [
+     "destroy",
+     "dist-tag rm"
+    ],
+    [
+     "destroy",
+     "owner rm"
+    ],
+    [
+     "destroy",
+     "token revoke"
+    ],
+    [
+     "secret",
+     "token list"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "python-publish": {
+   "programs": [
+    "twine"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "upload"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "uv": {
+   "programs": [
+    "uv",
+    "poetry",
+    "hatch",
+    "flit"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "publish"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "cargo": {
+   "programs": [
+    "cargo"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "publish"
+    ],
+    [
+     "destroy",
+     "yank"
+    ],
+    [
+     "change",
+     "owner"
+    ],
+    [
+     "change",
+     "login"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "gem": {
+   "programs": [
+    "gem"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "push"
+    ],
+    [
+     "destroy",
+     "yank"
+    ],
+    [
+     "change",
+     "owner"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "firebase": {
+   "programs": [
+    "firebase"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "secret",
+     "env pull"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "remove"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "secret",
+     "*:config:get"
+    ],
+    [
+     "secret",
+     "functions:secrets:access"
+    ],
+    [
+     "secret",
+     "apps:sdkconfig"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "*:set"
+    ],
+    [
+     "change",
+     "*:deploy"
+    ],
+    [
+     "change",
+     "*:enable"
+    ],
+    [
+     "change",
+     "*:clone"
+    ],
+    [
+     "change",
+     "*:create"
+    ],
+    [
+     "change",
+     "*:disable"
+    ],
+    [
+     "change",
+     "*:channel:deploy"
+    ],
+    [
+     "change",
+     "login*"
+    ],
+    [
+     "destroy",
+     "*:delete"
+    ],
+    [
+     "destroy",
+     "*:unset"
+    ],
+    [
+     "destroy",
+     "*:destroy"
+    ],
+    [
+     "destroy",
+     "*:prune"
+    ],
+    [
+     "read",
+     "*:list"
+    ],
+    [
+     "read",
+     "*:get"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "projects:list"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "vercel": {
+   "programs": [
+    "vercel",
+    "vc"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "secret",
+     "env pull"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "remove"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "secret",
+     "env pull"
+    ],
+    [
+     "secret",
+     "pull"
+    ],
+    [
+     "change",
+     "",
+     [
+      "nopos",
+      "--prod",
+      "--prebuilt"
+     ]
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "promote"
+    ],
+    [
+     "change",
+     "rollback"
+    ],
+    [
+     "change",
+     "alias set"
+    ],
+    [
+     "change",
+     "env add"
+    ],
+    [
+     "change",
+     "domains add"
+    ],
+    [
+     "change",
+     "dns add"
+    ],
+    [
+     "change",
+     "redeploy"
+    ],
+    [
+     "change",
+     "link"
+    ],
+    [
+     "destroy",
+     "remove"
+    ],
+    [
+     "destroy",
+     "rm"
+    ],
+    [
+     "destroy",
+     "env rm"
+    ],
+    [
+     "destroy",
+     "domains rm"
+    ],
+    [
+     "destroy",
+     "dns rm"
+    ],
+    [
+     "destroy",
+     "alias rm"
+    ],
+    [
+     "destroy",
+     "project rm"
+    ],
+    [
+     "read",
+     "ls"
+    ],
+    [
+     "read",
+     "list"
+    ],
+    [
+     "read",
+     "env ls"
+    ],
+    [
+     "read",
+     "inspect"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "whoami"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "domains ls"
+    ],
+    [
+     "read",
+     "project ls"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "netlify": {
+   "programs": [
+    "netlify",
+    "ntl"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "secret",
+     "env pull"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "remove"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "secret",
+     "env:get"
+    ],
+    [
+     "secret",
+     "env:list",
+     [
+      "--plain",
+      "--json"
+     ]
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "env:set"
+    ],
+    [
+     "change",
+     "env:import"
+    ],
+    [
+     "change",
+     "sites:create"
+    ],
+    [
+     "change",
+     "link"
+    ],
+    [
+     "change",
+     "functions:create"
+    ],
+    [
+     "destroy",
+     "sites:delete"
+    ],
+    [
+     "destroy",
+     "env:unset"
+    ],
+    [
+     "destroy",
+     "env:clone"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "env:list"
+    ],
+    [
+     "read",
+     "sites:list"
+    ],
+    [
+     "read",
+     "logs*"
+    ],
+    [
+     "read",
+     "--version"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "flyctl": {
+   "programs": [
+    "flyctl",
+    "fly"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "ssh issue"
+    ],
+    [
+     "secret",
+     "auth token"
+    ],
+    [
+     "secret",
+     "tokens create *"
+    ],
+    [
+     "destroy",
+     "destroy"
+    ],
+    [
+     "destroy",
+     "* destroy"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "destroy",
+     "secrets unset"
+    ],
+    [
+     "destroy",
+     "* remove"
+    ],
+    [
+     "destroy",
+     "* rm"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "* list"
+    ],
+    [
+     "read",
+     "* ls"
+    ],
+    [
+     "read",
+     "* show"
+    ],
+    [
+     "read",
+     "info"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "doctor"
+    ],
+    [
+     "read",
+     "config show"
+    ],
+    [
+     "read",
+     "auth whoami"
+    ],
+    [
+     "read",
+     "releases"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "launch"
+    ],
+    [
+     "change",
+     "secrets set"
+    ],
+    [
+     "change",
+     "scale *"
+    ],
+    [
+     "change",
+     "ssh console"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "wrangler": {
+   "programs": [
+    "wrangler"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "destroy",
+     "*:delete"
+    ],
+    [
+     "read",
+     "whoami"
+    ],
+    [
+     "read",
+     "tail"
+    ],
+    [
+     "read",
+     "* list"
+    ],
+    [
+     "read",
+     "*:list"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "deployments list"
+    ],
+    [
+     "read",
+     "versions list"
+    ],
+    [
+     "read",
+     "* get"
+    ],
+    [
+     "read",
+     "*:get"
+    ],
+    [
+     "unknown",
+     "dev"
+    ],
+    [
+     "unknown",
+     "types"
+    ],
+    [
+     "unknown",
+     "init"
+    ],
+    [
+     "change",
+     "deploy"
+    ],
+    [
+     "change",
+     "publish"
+    ],
+    [
+     "change",
+     "secret put"
+    ],
+    [
+     "change",
+     "secret bulk"
+    ],
+    [
+     "change",
+     "* put"
+    ],
+    [
+     "change",
+     "*:put"
+    ],
+    [
+     "change",
+     "* create"
+    ],
+    [
+     "change",
+     "rollback"
+    ],
+    [
+     "change",
+     "login"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "supabase": {
+   "programs": [
+    "supabase"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "db reset"
+    ],
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "destroy",
+     "secrets unset"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "* list"
+    ],
+    [
+     "read",
+     "db diff"
+    ],
+    [
+     "read",
+     "db lint"
+    ],
+    [
+     "read",
+     "migration list"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "gen *"
+    ],
+    [
+     "read",
+     "inspect *"
+    ],
+    [
+     "unknown",
+     "start"
+    ],
+    [
+     "unknown",
+     "stop"
+    ],
+    [
+     "unknown",
+     "init"
+    ],
+    [
+     "change",
+     "db push"
+    ],
+    [
+     "change",
+     "functions deploy"
+    ],
+    [
+     "change",
+     "secrets set"
+    ],
+    [
+     "change",
+     "link"
+    ],
+    [
+     "change",
+     "migration *"
+    ],
+    [
+     "change",
+     "login"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "stripe": {
+   "programs": [
+    "stripe"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "* delete"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "read",
+     "* list"
+    ],
+    [
+     "read",
+     "* retrieve"
+    ],
+    [
+     "read",
+     "listen"
+    ],
+    [
+     "read",
+     "logs tail"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "get"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "events resend"
+    ],
+    [
+     "change",
+     "* create"
+    ],
+    [
+     "change",
+     "* update"
+    ],
+    [
+     "change",
+     "trigger"
+    ],
+    [
+     "change",
+     "post"
+    ],
+    [
+     "change",
+     "login"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "heroku": {
+   "programs": [
+    "heroku"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "secret",
+     "config",
+     [
+      "nopos"
+     ]
+    ],
+    [
+     "secret",
+     "config:get"
+    ],
+    [
+     "secret",
+     "auth:token"
+    ],
+    [
+     "destroy",
+     "*:destroy"
+    ],
+    [
+     "destroy",
+     "config:unset"
+    ],
+    [
+     "destroy",
+     "*:remove"
+    ],
+    [
+     "destroy",
+     "*:delete"
+    ],
+    [
+     "destroy",
+     "pg:reset"
+    ],
+    [
+     "read",
+     "logs"
+    ],
+    [
+     "read",
+     "apps"
+    ],
+    [
+     "read",
+     "*:info"
+    ],
+    [
+     "read",
+     "ps"
+    ],
+    [
+     "read",
+     "releases"
+    ],
+    [
+     "read",
+     "*:list"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "auth:whoami"
+    ],
+    [
+     "change",
+     "config:set"
+    ],
+    [
+     "change",
+     "ps:scale"
+    ],
+    [
+     "change",
+     "releases:rollback"
+    ],
+    [
+     "change",
+     "*:create"
+    ],
+    [
+     "change",
+     "*:add"
+    ],
+    [
+     "change",
+     "run"
+    ],
+    [
+     "change",
+     "pg:psql"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "claude": {
+   "programs": [
+    "claude"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "destroy",
+     "mcp remove"
+    ],
+    [
+     "destroy",
+     "plugin uninstall"
+    ],
+    [
+     "destroy",
+     "plugin marketplace remove"
+    ],
+    [
+     "change",
+     "mcp add*"
+    ],
+    [
+     "change",
+     "plugin install"
+    ],
+    [
+     "change",
+     "plugin marketplace add"
+    ],
+    [
+     "change",
+     "plugin enable"
+    ],
+    [
+     "change",
+     "plugin disable"
+    ],
+    [
+     "change",
+     "plugin update"
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "read",
+     "mcp list"
+    ],
+    [
+     "read",
+     "mcp get"
+    ],
+    [
+     "read",
+     "plugin list"
+    ],
+    [
+     "read",
+     "plugin validate"
+    ],
+    [
+     "read",
+     "plugin marketplace list"
+    ],
+    [
+     "read",
+     "--version"
+    ],
+    [
+     "read",
+     "-v"
+    ],
+    [
+     "read",
+     "doctor"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "ssh": {
+   "programs": [
+    "ssh"
+   ],
+   "unknown_verb": "change",
+   "rules": [],
+   "remote_command": true
+  },
+  "scp": {
+   "programs": [
+    "scp",
+    "sftp"
+   ],
+   "unknown_verb": "change",
+   "rules": [],
+   "secret_paths": true
+  },
+  "rsync": {
+   "programs": [
+    "rsync"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "--delete*",
+      "--remove-source-files"
+     ]
+    ]
+   ],
+   "secret_paths": true
+  },
+  "curl": {
+   "programs": [
+    "curl"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "opt:-X,--request=DELETE"
+     ]
+    ],
+    [
+     "change",
+     "",
+     [
+      "opt:-X,--request=POST",
+      "opt:-X,--request=PUT",
+      "opt:-X,--request=PATCH",
+      "-d",
+      "--data*",
+      "-F",
+      "--form*",
+      "-T",
+      "--upload-file",
+      "--json"
+     ]
+    ],
+    [
+     "unknown",
+     "",
+     [
+      "-O",
+      "--remote-name*",
+      "--output-dir*",
+      "-D",
+      "--dump-header*",
+      "-c",
+      "--cookie-jar*"
+     ]
+    ],
+    [
+     "unknown",
+     "",
+     [
+      "-o",
+      "--output",
+      "!opt:-o,--output=/dev/null",
+      "!opt:-o,--output=-"
+     ]
+    ],
+    [
+     "unknown",
+     "",
+     [
+      "-K",
+      "--config"
+     ]
+    ]
+   ]
+  },
+  "wget": {
+   "programs": [
+    "wget"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "opt:--method=DELETE"
+     ]
+    ],
+    [
+     "change",
+     "",
+     [
+      "--post-data*",
+      "--post-file*",
+      "--body-data*",
+      "--body-file*",
+      "opt:--method=POST",
+      "opt:--method=PUT",
+      "opt:--method=PATCH"
+     ]
+    ],
+    [
+     "read",
+     "",
+     [
+      "opt:-O,--output-document=-",
+      "--spider"
+     ]
+    ]
+   ]
+  },
+  "httpie": {
+   "programs": [
+    "http",
+    "https",
+    "xh"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "destroy",
+     "DELETE"
+    ],
+    [
+     "change",
+     "POST"
+    ],
+    [
+     "change",
+     "PUT"
+    ],
+    [
+     "change",
+     "PATCH"
+    ],
+    [
+     "read",
+     "GET"
+    ],
+    [
+     "read",
+     "HEAD"
+    ]
+   ]
+  },
+  "psql": {
+   "programs": [
+    "psql",
+    "mysql",
+    "mariadb",
+    "sqlite3",
+    "cqlsh",
+    "clickhouse-client",
+    "duckdb"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [],
+   "sql_options": [
+    "-c",
+    "--command",
+    "-e",
+    "--execute",
+    "--query",
+    "-q"
+   ]
+  },
+  "mongosh": {
+   "programs": [
+    "mongosh",
+    "mongo"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [],
+   "sql_options": [
+    "--eval"
+   ]
+  },
+  "redis-cli": {
+   "programs": [
+    "redis-cli",
+    "valkey-cli"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "flushall"
+    ],
+    [
+     "destroy",
+     "flushdb"
+    ],
+    [
+     "destroy",
+     "del"
+    ],
+    [
+     "destroy",
+     "unlink"
+    ],
+    [
+     "destroy",
+     "hdel"
+    ],
+    [
+     "destroy",
+     "srem"
+    ],
+    [
+     "destroy",
+     "zrem"
+    ],
+    [
+     "destroy",
+     "lrem"
+    ],
+    [
+     "destroy",
+     "expire"
+    ],
+    [
+     "destroy",
+     "script flush"
+    ],
+    [
+     "destroy",
+     "shutdown"
+    ],
+    [
+     "destroy",
+     "config set"
+    ],
+    [
+     "destroy",
+     "debug"
+    ],
+    [
+     "read",
+     "get"
+    ],
+    [
+     "read",
+     "mget"
+    ],
+    [
+     "read",
+     "keys"
+    ],
+    [
+     "read",
+     "scan"
+    ],
+    [
+     "read",
+     "info"
+    ],
+    [
+     "read",
+     "ping"
+    ],
+    [
+     "read",
+     "ttl"
+    ],
+    [
+     "read",
+     "pttl"
+    ],
+    [
+     "read",
+     "type"
+    ],
+    [
+     "read",
+     "exists"
+    ],
+    [
+     "read",
+     "hget"
+    ],
+    [
+     "read",
+     "hgetall"
+    ],
+    [
+     "read",
+     "hkeys"
+    ],
+    [
+     "read",
+     "lrange"
+    ],
+    [
+     "read",
+     "llen"
+    ],
+    [
+     "read",
+     "smembers"
+    ],
+    [
+     "read",
+     "scard"
+    ],
+    [
+     "read",
+     "zrange"
+    ],
+    [
+     "read",
+     "dbsize"
+    ],
+    [
+     "read",
+     "monitor"
+    ],
+    [
+     "read",
+     "config get"
+    ],
+    [
+     "read",
+     "client list"
+    ],
+    [
+     "read",
+     "memory *"
+    ],
+    [
+     "read",
+     "slowlog get"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--version",
+      "--stat",
+      "--scan",
+      "--bigkeys",
+      "--latency*",
+      "--memkeys",
+      "--hotkeys"
+     ]
+    ],
+    [
+     "destroy",
+     "",
+     [
+      "nopos",
+      "!--version",
+      "!--stat",
+      "!--scan",
+      "!--bigkeys",
+      "!--latency*",
+      "!--memkeys",
+      "!--hotkeys"
+     ]
+    ]
+   ],
+   "value_flags": [
+    "-h",
+    "-p",
+    "-a",
+    "-n",
+    "-u",
+    "--user",
+    "--pass",
+    "-s",
+    "--tls-cert",
+    "--tls-key"
+   ],
+   "verb_at_start": true
+  },
+  "systemctl": {
+   "programs": [
+    "systemctl"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "show"
+    ],
+    [
+     "read",
+     "list-*"
+    ],
+    [
+     "read",
+     "is-*"
+    ],
+    [
+     "read",
+     "cat"
+    ],
+    [
+     "read",
+     "",
+     [
+      "nopos"
+     ]
+    ],
+    [
+     "change",
+     "stop"
+    ],
+    [
+     "change",
+     "start"
+    ],
+    [
+     "change",
+     "restart"
+    ],
+    [
+     "change",
+     "reload"
+    ],
+    [
+     "change",
+     "disable"
+    ],
+    [
+     "change",
+     "enable"
+    ],
+    [
+     "change",
+     "mask"
+    ],
+    [
+     "change",
+     "unmask"
+    ],
+    [
+     "change",
+     "kill"
+    ],
+    [
+     "change",
+     "daemon-reload"
+    ],
+    [
+     "change",
+     "edit"
+    ],
+    [
+     "change",
+     "set-*"
+    ],
+    [
+     "destroy",
+     "poweroff"
+    ],
+    [
+     "destroy",
+     "reboot"
+    ],
+    [
+     "destroy",
+     "halt"
+    ]
+   ],
+   "verb_at_start": true,
+   "value_flags": [
+    "-H",
+    "--host",
+    "-M",
+    "--machine",
+    "-p",
+    "--property",
+    "-t",
+    "--type",
+    "--state",
+    "-n",
+    "--lines",
+    "-o",
+    "--output"
+   ]
+  },
+  "crontab": {
+   "programs": [
+    "crontab"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "-r"
+     ]
+    ]
+   ]
+  },
+  "rm": {
+   "programs": [
+    "rm",
+    "rmdir",
+    "shred",
+    "wipefs",
+    "fdisk",
+    "sfdisk",
+    "parted",
+    "mkfs",
+    "mkfs.*",
+    "mkswap",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "halt",
+    "truncate",
+    "unlink",
+    "srm"
+   ],
+   "unknown_verb": "destroy",
+   "rules": []
+  },
+  "dd": {
+   "programs": [
+    "dd"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "arg:of=*"
+     ]
+    ]
+   ]
+  },
+  "find": {
+   "programs": [
+    "find",
+    "fd",
+    "fdfind"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "-delete"
+     ]
+    ]
+   ]
+  },
+  "sed": {
+   "programs": [
+    "sed"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "change",
+     "",
+     [
+      "-i",
+      "--in-place*"
+     ]
+    ]
+   ]
+  },
+  "chmod": {
+   "programs": [
+    "chmod",
+    "chown",
+    "chgrp",
+    "setfacl",
+    "chattr"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "change",
+     "",
+     [
+      "-R",
+      "--recursive"
+     ]
+    ]
+   ]
+  },
+  "kill": {
+   "programs": [
+    "kill",
+    "pkill",
+    "killall",
+    "xkill"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "read",
+     "",
+     [
+      "-l",
+      "-L",
+      "--list"
+     ]
+    ]
+   ]
+  },
+  "sudo": {
+   "programs": [
+    "sudo",
+    "doas",
+    "su",
+    "pkexec"
+   ],
+   "unknown_verb": "change",
+   "rules": []
+  },
+  "core-read": {
+   "programs": [
+    "ls",
+    "pwd",
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "jq",
+    "awk",
+    "gawk",
+    "cut",
+    "tr",
+    "echo",
+    "printf",
+    "date",
+    "which",
+    "whereis",
+    "whoami",
+    "id",
+    "uname",
+    "hostname",
+    "df",
+    "du",
+    "free",
+    "uptime",
+    "ps",
+    "pgrep",
+    "stat",
+    "file",
+    "diff",
+    "cmp",
+    "comm",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "nproc",
+    "lscpu",
+    "lsblk",
+    "true",
+    "false",
+    "test",
+    "[",
+    "[[",
+    "column",
+    "fold",
+    "nl",
+    "rev",
+    "tac",
+    "paste",
+    "join",
+    "seq",
+    "yes",
+    "sleep",
+    "strings",
+    "xxd",
+    "od",
+    "hexdump",
+    "base64",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "cksum",
+    "cd",
+    "pushd",
+    "popd",
+    "shift",
+    "return",
+    "exit",
+    "wait",
+    "trap",
+    ":",
+    "lsof",
+    "netstat",
+    "ss",
+    "ping",
+    "dig",
+    "nslookup",
+    "host",
+    "whois",
+    "traceroute",
+    "getent",
+    "locale",
+    "tput",
+    "clear",
+    "history",
+    "jobs",
+    "fg",
+    "bg",
+    "help",
+    "man",
+    "info",
+    "vmstat",
+    "iostat",
+    "mpstat",
+    "sar",
+    "top",
+    "htop",
+    "zcat",
+    "zgrep",
+    "bzcat",
+    "xzcat",
+    "diff3",
+    "sdiff",
+    "look",
+    "expr",
+    "bc",
+    "factor",
+    "numfmt",
+    "getconf",
+    "dircolors",
+    "tty",
+    "groups",
+    "users",
+    "who",
+    "w",
+    "last",
+    "logname",
+    "arch",
+    "sw_vers",
+    "system_profiler"
+   ],
+   "unknown_verb": "read",
+   "rules": []
+  },
+  "perl": {
+   "programs": [
+    "perl",
+    "ruby",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "php",
+    "lua"
+   ],
+   "unknown_verb": "unknown",
+   "rules": []
+  },
+  "ccrew": {
+   "programs": [
+    "ccrew",
+    "ccrew.py"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "read",
+     "mode"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "detect"
+    ],
+    [
+     "read",
+     "doctor"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "help"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h",
+      "--version"
+     ]
+    ],
+    [
+     "change",
+     "update"
+    ],
+    [
+     "read",
+     "update",
+     [
+      "--check"
+     ]
+    ],
+    [
+     "read",
+     "sessions list"
+    ],
+    [
+     "change",
+     "sessions move"
+    ],
+    [
+     "destroy",
+     "sessions delete"
+    ],
+    [
+     "change",
+     "update policy"
+    ],
+    [
+     "change",
+     "sessions restore"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "service": {
+   "programs": [
+    "service"
+   ],
+   "unknown_verb": "unknown",
+   "rules": [
+    [
+     "read",
+     "* status"
+    ],
+    [
+     "read",
+     "--status-all"
+    ],
+    [
+     "change",
+     "* stop"
+    ],
+    [
+     "change",
+     "* start"
+    ],
+    [
+     "change",
+     "* restart"
+    ],
+    [
+     "change",
+     "* reload"
+    ],
+    [
+     "change",
+     "* force-reload"
+    ]
+   ],
+   "verb_at_start": true
+  },
+  "sort": {
+   "programs": [
+    "sort"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "unknown",
+     "",
+     [
+      "-o",
+      "--output*"
+     ]
+    ]
+   ]
+  },
+  "uniq": {
+   "programs": [
+    "uniq"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "unknown",
+     "",
+     [
+      "pos2"
+     ]
+    ]
+   ]
+  },
+  "tree": {
+   "programs": [
+    "tree"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "unknown",
+     "",
+     [
+      "-o"
+     ]
+    ]
+   ]
+  },
+  "yq": {
+   "programs": [
+    "yq"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "change",
+     "",
+     [
+      "-i",
+      "--inplace"
+     ]
+    ]
+   ]
+  },
+  "dropdb": {
+   "programs": [
+    "dropdb",
+    "dropuser"
+   ],
+   "unknown_verb": "destroy",
+   "rules": []
+  },
+  "createdb": {
+   "programs": [
+    "createdb",
+    "createuser"
+   ],
+   "unknown_verb": "change",
+   "rules": []
+  },
+  "pg_restore": {
+   "programs": [
+    "pg_restore",
+    "mongorestore"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "-c",
+      "--clean",
+      "--drop"
+     ]
+    ]
+   ]
+  },
+  "pg_dump": {
+   "programs": [
+    "pg_dump",
+    "pg_dumpall",
+    "mysqldump",
+    "mongodump"
+   ],
+   "unknown_verb": "read",
+   "rules": []
+  },
+  "mysqladmin": {
+   "programs": [
+    "mysqladmin",
+    "mariadb-admin"
+   ],
+   "unknown_verb": "change",
+   "rules": [
+    [
+     "destroy",
+     "drop"
+    ],
+    [
+     "destroy",
+     "shutdown"
+    ],
+    [
+     "destroy",
+     "kill"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "processlist"
+    ],
+    [
+     "read",
+     "variables"
+    ],
+    [
+     "read",
+     "version"
+    ],
+    [
+     "read",
+     "ping"
+    ],
+    [
+     "read",
+     "extended-status"
+    ]
+   ],
+   "value_flags": [
+    "-h",
+    "--host",
+    "-u",
+    "--user",
+    "-P",
+    "--port",
+    "-S",
+    "--socket"
+   ]
+  },
+  "shell-builtins": {
+   "programs": [
+    "set",
+    "export",
+    "declare",
+    "typeset",
+    "readonly",
+    "local",
+    "unset",
+    "shopt",
+    "alias",
+    "unalias",
+    "hash",
+    "type",
+    "ulimit",
+    "umask"
+   ],
+   "unknown_verb": "read",
+   "rules": []
+  },
+  "update.py": {
+   "programs": [
+    "update.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "read",
+     "latest-tag"
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "now",
+     [
+      "--check"
+     ]
+    ],
+    [
+     "change",
+     "now"
+    ],
+    [
+     "change",
+     "policy"
+    ],
+    [
+     "change",
+     "",
+     [
+      "--hook"
+     ]
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h"
+     ]
+    ]
+   ]
+  },
+  "sessions.py": {
+   "programs": [
+    "sessions.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "read",
+     "list"
+    ],
+    [
+     "change",
+     "move"
+    ],
+    [
+     "destroy",
+     "delete"
+    ],
+    [
+     "change",
+     "restore"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h"
+     ]
+    ]
+   ]
+  }
+ }
+}

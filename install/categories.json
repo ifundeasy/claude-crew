@@ -4,50 +4,98 @@
       "id": "leadership",
       "title": "Leadership and architecture",
       "summary": "Engineering management, technical leadership, solution architecture, multi-team delivery",
-      "agents": ["engineering-manager", "tech-lead", "solution-architect", "delivery-program-manager"]
+      "agents": [
+        "engineering-manager",
+        "tech-lead",
+        "solution-architect",
+        "delivery-program-manager"
+      ]
     },
     {
       "id": "product",
       "title": "Product and design",
       "summary": "Product management, UX and UI design",
-      "agents": ["product-manager", "product-designer"]
+      "agents": [
+        "product-manager",
+        "product-designer"
+      ]
     },
     {
       "id": "business",
       "title": "Business, data, and knowledge",
       "summary": "Business analysis, data analytics, FinOps, research, information architecture, technical writing",
-      "agents": ["business-analyst", "data-analyst", "finops-analyst", "research-analyst", "information-architect", "technical-writer"]
+      "agents": [
+        "business-analyst",
+        "data-analyst",
+        "finops-analyst",
+        "research-analyst",
+        "information-architect",
+        "technical-writer"
+      ]
     },
     {
       "id": "engineering",
       "title": "Software engineering",
       "summary": "Backend, frontend, database, QA, AI and LLM engineering",
-      "agents": ["backend-engineer", "frontend-engineer", "database-engineer", "qa-engineer", "ai-llm-engineer"]
+      "agents": [
+        "backend-engineer",
+        "frontend-engineer",
+        "database-engineer",
+        "qa-engineer",
+        "ai-llm-engineer"
+      ]
     },
     {
       "id": "infrastructure",
       "title": "Infrastructure and operations",
       "summary": "DevOps, cloud infrastructure and cost optimisation, systems, SRE, release and change management",
-      "agents": ["devops-platform-engineer", "cloud-infrastructure-engineer", "systems-engineer", "site-reliability-engineer", "release-change-manager"]
+      "agents": [
+        "devops-platform-engineer",
+        "cloud-infrastructure-engineer",
+        "systems-engineer",
+        "site-reliability-engineer",
+        "release-change-manager"
+      ]
     },
     {
       "id": "security",
       "title": "Security",
       "summary": "Security architecture, AppSec, offensive security, cloud security, detection, SIEM, threat hunting, purple team, incident response",
-      "agents": ["security-architect", "appsec-engineer", "offensive-security-engineer", "cloud-security-engineer", "detection-engineer", "siem-engineer", "threat-hunter", "detection-validation-engineer", "incident-responder"]
+      "agents": [
+        "security-architect",
+        "appsec-engineer",
+        "offensive-security-engineer",
+        "cloud-security-engineer",
+        "detection-engineer",
+        "siem-engineer",
+        "threat-hunter",
+        "detection-validation-engineer",
+        "incident-responder"
+      ]
     },
     {
       "id": "governance",
       "title": "Governance, quality, and legal",
       "summary": "Deliverable QA, legal and compliance, GRC and third-party risk, clean-room parity",
-      "agents": ["quality-compliance-reviewer", "legal-compliance-counsel", "grc-analyst", "clean-room-parity-analyst"]
+      "agents": [
+        "quality-compliance-reviewer",
+        "legal-compliance-counsel",
+        "grc-analyst",
+        "clean-room-parity-analyst"
+      ]
     },
     {
       "id": "agent-platform",
       "title": "Agent platform",
       "summary": "Agents, skills, hooks, and AI CLI configuration",
-      "agents": ["agent-platform-engineer"]
+      "agents": [
+        "agent-platform-engineer"
+      ]
     }
   ],
-  "always_skills": ["operating-principles", "orchestration"]
+  "always_skills": [
+    "operating-principles",
+    "orchestration",
+    "session-manager"
+  ]
 }

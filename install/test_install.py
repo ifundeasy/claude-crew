@@ -289,8 +289,9 @@ class Combine(Base):
         self.assertEqual(settings["model"], "opus")
         self.assertEqual(settings["$schema"], "https://example.test/schema.json")
         self.assertEqual(settings["permissions"]["allow"], ["Bash(pnpm test)"])
-        self.assertEqual(settings["permissions"]["deny"], ["Read(./.env)", "Read(./.env.*)"])
-        self.assertIn("Bash(git push *)", settings["permissions"]["ask"])
+        self.assertEqual(settings["permissions"]["deny"], ["Read(./.env)"])  # the user's own rule; no earlier claude-crew install
+        self.assertNotIn("ask", settings["permissions"])
+        self.assertEqual(len(guard_entries(settings)), 1)
         self.assertTrue(any("$schema" in n for n in out["notes"]))
 
     def test_gitignore_without_trailing_newline_is_extended_once(self):
@@ -799,7 +800,7 @@ class Symlinks(Base):
         self.assertTrue((claude / "CLAUDE.md").is_symlink())
         data = json.loads(dot.read_text())
         self.assertEqual(data["model"], "opus")
-        self.assertIn("permissions", data)
+        self.assertIn("hooks", data)  # written through the link: the guard hook landed in the linked file
         self.assertIn(install.BEGIN_MD, work.read_text())
         self.assertIn(f"wrote through symlink settings.json -> {dot.resolve()}", out["notes"])
         self.assertIn(f"wrote through symlink CLAUDE.md -> {work.resolve()}", out["notes"])
@@ -1068,7 +1069,7 @@ class CombineNotes(Base):
         self.assertEqual(code, 0)
         env = json.loads((self.proj / ".claude/settings.json").read_text())["env"]
         self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", env)
-        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "8")  # other env keys stay
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")  # other env keys stay
         self.assertFalse(json.loads((self.proj / ".claude/.claude-crew.json").read_text())["agent_teams"])
         self.assertTrue(any("agent teams (experimental) off; removed CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" in n for n in out["notes"]))
         code, out = self.run_cli()  # stays off on a rerun without flags
@@ -1104,31 +1105,229 @@ class CombineNotes(Base):
         self.assertEqual(set(out["counts"]), {"unchanged"})
         self.assertTrue(out["agent_teams"])
 
-    # m3
+    # m3: skip_allowed still guards any template deny or ask entry the user allows (v0.3 templates ship none)
     def test_template_deny_and_ask_entries_the_user_allows_are_skipped(self):
-        self.write(".claude/settings.json", json.dumps({"permissions": {"allow": ["Read(./.env)", "Bash(git push *)"]}}))
-        code, out = self.run_cli("--mode", "combine", "--profile", "minimal")
-        self.assertEqual(code, 0)
-        perms = json.loads((self.proj / ".claude/settings.json").read_text())["permissions"]
-        self.assertEqual(perms["deny"], ["Read(./.env.*)"])
-        self.assertNotIn("Bash(git push *)", perms["ask"])
-        self.assertIn("Bash(rm -rf *)", perms["ask"])
-        notes = " ".join(out["notes"])
-        self.assertIn("deny entry Read(./.env) because your allow list has it", notes)
-        self.assertIn("ask entry Bash(git push *) because your allow list has it", notes)
+        existing = {"permissions": {"allow": ["Read(./.env)", "Bash(git push *)"]}}
+        merged = {"permissions": {"allow": ["Read(./.env)", "Bash(git push *)"], "deny": ["Read(./.env)", "Read(./.env.*)"],
+                                  "ask": ["Bash(rm -rf *)", "Bash(git push *)"]}}
+        skipped = []
+        out = install.skip_allowed(merged, existing, skipped)["permissions"]
+        self.assertEqual(out["deny"], ["Read(./.env.*)"])
+        self.assertEqual(out["ask"], ["Bash(rm -rf *)"])
+        self.assertEqual(skipped, [("deny", "Read(./.env)"), ("ask", "Bash(git push *)")])
 
     def test_unrelated_allow_entries_skip_nothing(self):  # false-positive trap
-        self.write(".claude/settings.json", json.dumps({"permissions": {"allow": ["Bash(ls)"], "deny": []}}))
-        code, out = self.run_cli("--mode", "combine", "--profile", "minimal")
-        perms = json.loads((self.proj / ".claude/settings.json").read_text())["permissions"]
-        self.assertEqual(perms["deny"], ["Read(./.env)", "Read(./.env.*)"])
-        self.assertFalse(any("skipped" in n for n in out["notes"]))
+        existing = {"permissions": {"allow": ["Bash(ls)"], "deny": []}}
+        merged = {"permissions": {"allow": ["Bash(ls)"], "deny": ["Read(./.env)"]}}
+        skipped = []
+        self.assertEqual(install.skip_allowed(merged, existing, skipped)["permissions"]["deny"], ["Read(./.env)"])
+        self.assertEqual(skipped, [])
 
-    def test_replace_mode_does_not_skip(self):
-        self.write(".claude/settings.json", json.dumps({"permissions": {"allow": ["Read(./.env)"]}}))
-        self.run_cli("--mode", "replace", "--profile", "minimal")
-        perms = json.loads((self.proj / ".claude/settings.json").read_text())["permissions"]
-        self.assertIn("Read(./.env)", perms["deny"])
+    def test_v03_template_has_no_permission_rules(self):  # the guard decides; settings rules cannot be lifted per project
+        template = json.loads((SOURCE / "templates/settings.json").read_text())
+        self.assertNotIn("permissions", template)
+
+
+def guard_entries(settings: dict) -> list:
+    return [h for e in settings.get("hooks", {}).get("PreToolUse", []) for h in e.get("hooks", [])
+            if "crew_guard.py" in h.get("command", "")]
+
+
+class Guard(Base):
+    """E1: the crew-guard hook, its runtime files, the mode file, and the v0.2 rule migration."""
+
+    def settings(self, root=None) -> dict:
+        return json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+
+    def test_project_install_registers_the_guard_once_with_fail_closed(self):
+        code, out = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        entries = self.settings()["hooks"]["PreToolUse"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["matcher"], "*")
+        hook = entries[0]["hooks"][0]
+        self.assertEqual(hook, {"type": "command", "command": 'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/crew_guard.py"',
+                                "timeout": 10, "onFailure": "block"})
+        for name in install.GUARD_FILES:
+            self.assertEqual((self.proj / ".claude/claude-crew" / name).read_bytes(), (SOURCE / "install/guard" / name).read_bytes())
+        code, out = self.run_cli()
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(len(guard_entries(self.settings())), 1)
+
+    def test_global_install_uses_an_absolute_path(self):
+        code, out = self.run_cli("--profile", "minimal", scope="global")
+        self.assertEqual(code, 0)
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        [hook] = guard_entries(settings)
+        self.assertEqual(hook["command"], f'"{install.hook_python()}" -I "{(self.home / ".claude/claude-crew/crew_guard.py").resolve()}"')
+        self.assertTrue(Path(install.hook_python()).is_absolute())  # never `python3` from PATH, which a write could shadow
+        self.assertTrue((self.home / ".claude/claude-crew/ccrew.py").is_file())
+
+    def test_user_hooks_are_kept_and_an_old_guard_entry_is_replaced(self):
+        mine = {"type": "command", "command": "my-linter.sh"}
+        old_guard = {"type": "command", "command": 'python3 "/old/place/crew_guard.py"'}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [mine, old_guard]}, {"matcher": "Edit", "hooks": [old_guard]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [mine]}]}}))
+        code, out = self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertEqual(code, 0)
+        hooks = self.settings()["hooks"]
+        self.assertEqual(hooks["PreToolUse"][0], {"matcher": "Bash", "hooks": [mine]})
+        self.assertEqual(len(hooks["PreToolUse"]), 2)  # the empty Edit group is gone, the new guard is added once
+        self.assertEqual(len(guard_entries(self.settings())), 1)
+        self.assertEqual(hooks["PostToolUse"], [{"matcher": "*", "hooks": [mine]}])
+
+    def test_permissions_flag_writes_the_mode_file_and_keeps_an_unchanged_one(self):
+        code, out = self.run_cli("--profile", "minimal", "--permissions", "ask")
+        self.assertEqual(code, 0)
+        path = self.proj / ".claude/claude-crew.local.json"
+        data = json.loads(path.read_text())
+        self.assertEqual((data["mode"], data["set_by"]), ("ask", "installer"))
+        self.assertEqual(out["permissions"]["mode"], "ask")
+        self.assertEqual(json.loads((self.proj / ".claude/.claude-crew.json").read_text())["permissions"], "ask")
+        before = path.read_bytes()
+        code, out = self.run_cli("--permissions", "ask")
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(out["previous"]["permissions"], "ask")
+        code, out = self.run_cli("--permissions", "yolo")
+        self.assertEqual(json.loads(path.read_text())["mode"], "yolo")
+
+    def test_global_permissions_flag(self):
+        self.run_cli("--profile", "minimal", "--permissions", "strict", scope="global")
+        self.assertEqual(json.loads((self.home / ".claude/claude-crew/mode.json").read_text())["mode"], "strict")
+
+    def test_no_flag_writes_no_mode_file(self):  # true negative: no file means strict, or the global mode in a project
+        code, out = self.run_cli("--profile", "minimal")
+        self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+        self.assertEqual(out["permissions"]["mode"], "strict")
+        self.assertEqual(out["permissions"]["source"], "inherits the global mode, else strict")
+
+    def test_invalid_permissions_value_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            install.parse_args(["--permissions", "permissive"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_v02_rules_are_removed_after_an_earlier_install(self):
+        self.run_cli("--profile", "minimal")
+        settings = self.settings()
+        settings["permissions"] = {"deny": ["Read(./.env)", "Read(./.env.*)", "Read(./secrets/**)"],
+                                   "ask": ["Bash(rm -rf *)", "Bash(git push *)"], "allow": ["Bash(make)"]}
+        (self.proj / ".claude/settings.json").write_text(json.dumps(settings))
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        perms = self.settings()["permissions"]
+        self.assertEqual(perms, {"deny": ["Read(./secrets/**)"], "allow": ["Bash(make)"]})
+        self.assertTrue(any("removed the v0.2 rules" in n for n in out["notes"]))
+
+    def test_same_rules_without_an_earlier_install_are_the_users(self):  # true negative
+        self.write(".claude/settings.json", json.dumps({"permissions": {"ask": ["Bash(git push *)"]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertEqual(self.settings()["permissions"], {"ask": ["Bash(git push *)"]})
+
+    def test_gitignore_keeps_the_personal_mode_file_out(self):
+        self.run_cli("--profile", "minimal")
+        self.assertIn(".claude/claude-crew.local.json\n", (self.proj / ".gitignore").read_text())
+
+    def test_report_shows_the_mode_and_detected_clis(self):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        for name in ("kubectl", "op", "notacli"):
+            tool = bin_dir / name
+            tool.write_text("#!/bin/sh\n")
+            tool.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            code, text, _ = self.run_human("--profile", "minimal", "--permissions", "ask", "--dry-run")
+            code, out = self.run_cli("--profile", "minimal", "--dry-run")
+        self.assertIn("Permissions: ask (set now;", text)
+        self.assertIn("CLIs found: kubectl, op", text)
+        self.assertEqual(out["detected_clis"], ["kubectl", "op"])
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "empty")}):
+            code, out = self.run_cli("--profile", "minimal", "--dry-run")
+        self.assertEqual(out["detected_clis"], [])
+
+    def test_restore_removes_the_guard_again(self):
+        self.write(".claude/settings.json", '{"model": "opus"}\n')
+        code, out = self.run_cli("--mode", "combine", "--profile", "minimal", "--permissions", "strict")
+        code, result = self.restore_cli(out["backup"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text()), {"model": "opus"})
+        self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+
+
+class AutoUpdate(Base):
+    """E3: the update policy file and the SessionStart hook."""
+
+    def settings(self) -> dict:
+        return json.loads((self.proj / ".claude/settings.json").read_text())
+
+    def starts(self):
+        return [h for e in self.settings().get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])]
+
+    def state(self) -> dict:
+        return json.loads((self.proj / ".claude/claude-crew/update.json").read_text())
+
+    def test_auto_writes_the_policy_and_registers_the_hook_once(self):
+        code, out = self.run_cli("--profile", "minimal", "--auto-update", "auto", "--update-repo", "https://example.test/x.git")
+        self.assertEqual(code, 0)
+        self.assertEqual((self.state()["policy"], self.state()["repo"]), ("auto", "https://example.test/x.git"))
+        [hook] = [h for h in self.starts() if "update.py" in h["command"]]
+        self.assertEqual(hook["command"], 'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/update.py" --hook')
+        self.assertNotIn("onFailure", hook)  # an update check never blocks a session
+        self.assertEqual(out["auto_update"], "auto")
+        self.assertTrue((self.proj / ".claude/claude-crew/update.py").is_file())
+        manifest = json.loads((self.proj / ".claude/.claude-crew.json").read_text())
+        self.assertIn(".claude/claude-crew/update.py", manifest["files"])
+        self.assertNotIn(".claude/claude-crew/update.json", manifest["files"])  # user state, never a conflict
+        code, out = self.run_cli()
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(len([h for h in self.starts() if "update.py" in h["command"]]), 1)
+
+    def test_off_removes_only_the_updater_hook(self):
+        mine = {"type": "command", "command": "my-start.sh"}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [mine]}]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal", "--auto-update", "notify")
+        self.assertEqual(len(self.starts()), 2)
+        self.run_cli("--auto-update", "off")
+        self.assertEqual(self.starts(), [mine])
+        self.assertEqual(self.state()["policy"], "off")
+
+    def test_rerun_without_the_flag_keeps_the_policy_and_the_last_result(self):
+        self.run_cli("--profile", "minimal", "--auto-update", "auto")
+        path = self.proj / ".claude/claude-crew/update.json"
+        state = self.state()
+        state.update(last_check="2026-11-29T10:00:00+07:00", last_result={"ok": True, "message": "updated"})
+        path.write_text(json.dumps(state))
+        code, out = self.run_cli()
+        self.assertEqual(out["auto_update"], "auto")
+        self.assertEqual(self.state()["last_result"], {"ok": True, "message": "updated"})
+        self.run_cli("--auto-update", "notify")
+        self.assertEqual(self.state()["last_check"], "2026-11-29T10:00:00+07:00")
+
+    def test_no_choice_means_off_and_no_file(self):  # an installer run by hand never opts into updates
+        code, out = self.run_cli("--profile", "minimal")
+        self.assertEqual(out["auto_update"], "off")
+        self.assertFalse((self.proj / ".claude/claude-crew/update.json").exists())
+        self.assertEqual([h for h in self.starts() if "update.py" in h["command"]], [])
+
+    def test_no_credential_is_stored(self):
+        self.run_cli("--profile", "minimal", "--auto-update", "auto", "--update-repo", "https://user:secret@example.test/x.git")
+        self.assertEqual(self.state()["repo"], "https://example.test/x.git")
+        code, _ = self.run_cli("--auto-update", "auto", "--update-repo=--upload-pack=evil")  # an option smuggled as a URL
+        self.assertEqual(code, install.EXIT_USAGE)
+
+    def test_global_hook_uses_an_absolute_interpreter(self):
+        self.run_cli("--profile", "minimal", "--auto-update", "auto", scope="global")
+        settings = json.loads((self.home / ".claude/settings.json").read_text())
+        [hook] = [h for e in settings["hooks"]["SessionStart"] for h in e["hooks"]]
+        self.assertTrue(hook["command"].startswith(f'"{install.hook_python()}" -I "'))
+
+    def test_gitignore_keeps_the_per_user_state_out(self):
+        self.run_cli("--profile", "minimal")
+        gi = (self.proj / ".gitignore").read_text()
+        for name in ("update.json", "update.lock", "update.log"):
+            self.assertIn(f".claude/claude-crew/{name}\n", gi)
+        self.assertNotIn("update.py", gi)
 
 
 class PartialFailure(Base):
@@ -1394,22 +1593,22 @@ class Encoding(Base):
 
 class MachineLimits(Base):
     def test_formula(self):
-        for (cores, ram), expected in (((2, 4), (2, 1)), ((4, 8), (4, 2)), ((8, 16), (8, 4)),
-                                       ((16, 64), (10, 8)), ((1, 1), (1, 1))):
+        for (cores, ram), expected in (((2, 4), (20, 1)), ((4, 8), (20, 2)), ((8, 16), (20, 4)),
+                                       ((16, 64), (20, 8)), ((1, 1), (20, 1)), ((1, 2), (20, 1)), ((128, 1024), (20, 64))):
             with self.subTest(cores=cores, ram=ram):
                 self.assertEqual(install.machine_caps(cores, ram), expected)
 
     def test_values_reach_claude_md_settings_and_manifest(self):
         code, out = self.run_cli("--profile", "minimal")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "8")
+        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")
         md = (self.proj / "CLAUDE.md").read_text()
         self.assertIn("8 CPU cores, 16 GB RAM", md)
-        self.assertIn("At most 8 subagents", md)
+        self.assertIn("At most 20 subagents", md)
         self.assertIn("never above 4", md)
         machine = json.loads((self.proj / ".claude/.claude-crew.json").read_text())["machine"]
         self.assertEqual({k: machine[k] for k in ("cores", "ram_gb", "max_agents", "max_heavy_jobs")},
-                         {"cores": 8, "ram_gb": 16, "max_agents": 8, "max_heavy_jobs": 4})
+                         {"cores": 8, "ram_gb": 16, "max_agents": 20, "max_heavy_jobs": 4})
         self.assertRegex(machine["measured_at"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertIn(f"({machine['measured_at']})", md)
 
@@ -1446,11 +1645,11 @@ class MachineLimits(Base):
 
         code, out = self.run_cli("--max-agents", "auto")
         self.assertEqual(code, 0)
-        self.assertEqual((out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (8, 2))
+        self.assertEqual((out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (20, 2))
         self.assertEqual(json.loads(manifest.read_text())["machine"]["overrides"], {"max_heavy_jobs": 2})
         env = json.loads((self.proj / ".claude/settings.json").read_text())["env"]
-        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "8")  # the saved 3 was the installer's value
-        self.assertIn("At most 8 subagents", (self.proj / "CLAUDE.md").read_text())
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")  # the saved 3 was the installer's value
+        self.assertIn("At most 20 subagents", (self.proj / "CLAUDE.md").read_text())
         self.assertFalse(any("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS" in n for n in out["notes"]))
 
         code, out = self.run_cli("--max-heavy-jobs", "AUTO")
@@ -1473,7 +1672,7 @@ class MachineLimits(Base):
         code, out = self.run_cli("--dry-run")
         self.assertEqual(code, 0)
         self.assertEqual(out["machine"]["overrides"], {})
-        self.assertEqual(out["machine"]["max_agents"], 8)
+        self.assertEqual(out["machine"]["max_agents"], 20)
 
     def test_invalid_overrides_are_refused(self):
         for flag in ("--max-agents", "--max-heavy-jobs"):
@@ -1502,8 +1701,40 @@ class MachineLimits(Base):
         md = (self.proj / "CLAUDE.md").read_text()
         self.assertIn("(2099-01-01): 16 CPU cores, 64 GB RAM", md)
         env = json.loads((self.proj / ".claude/settings.json").read_text())["env"]
-        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "10")  # the earlier value was the installer's
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")  # the earlier value was the installer's
         self.assertFalse(any("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS" in n for n in out["notes"]))
+
+    def test_v02_install_with_the_installers_10_upgrades_to_20(self):  # v0.2 wrote min(10, cores, RAM/2)
+        self.run_cli("--profile", "minimal")
+        manifest = self.proj / ".claude/.claude-crew.json"
+        data = json.loads(manifest.read_text())
+        data["machine"]["max_agents"] = 10
+        manifest.write_text(json.dumps(data))
+        settings = self.proj / ".claude/settings.json"
+        cfg = json.loads(settings.read_text())
+        cfg["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] = "10"
+        settings.write_text(json.dumps(cfg))
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(settings.read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")
+        self.assertFalse(any("kept your CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS" in n for n in out["notes"]))
+        self.assertIn("At most 20 subagents", (self.proj / "CLAUDE.md").read_text())
+
+    def test_v02_install_with_a_user_value_keeps_it(self):  # true negative of the upgrade: 12 was the user's, not the installer's 10
+        self.run_cli("--profile", "minimal")
+        manifest = self.proj / ".claude/.claude-crew.json"
+        data = json.loads(manifest.read_text())
+        data["machine"]["max_agents"] = 10
+        manifest.write_text(json.dumps(data))
+        settings = self.proj / ".claude/settings.json"
+        cfg = json.loads(settings.read_text())
+        cfg["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] = "12"
+        settings.write_text(json.dumps(cfg))
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(settings.read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "12")
+        self.assertTrue(any("kept your CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=12" in n for n in out["notes"]))
+        self.assertIn("At most 12 subagents", (self.proj / "CLAUDE.md").read_text())
 
     def test_user_value_wins_in_combine_and_the_note_names_it(self):
         self.write(".claude/settings.json", json.dumps({"env": {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "3"}}))
@@ -1514,7 +1745,7 @@ class MachineLimits(Base):
         self.assertTrue(any("kept your CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=3" in n for n in out["notes"]))
         md = (self.proj / "CLAUDE.md").read_text()
         self.assertIn("At most 3 subagents", md)  # CLAUDE.md agrees with settings
-        self.assertNotIn("At most 8 subagents", md)
+        self.assertNotIn("At most 20 subagents", md)
         machine = json.loads((self.proj / ".claude/.claude-crew.json").read_text())["machine"]
         self.assertEqual((machine["max_agents"], machine["overrides"]), (3, {"max_agents": 3}))
         code, out = self.run_cli()
@@ -1533,13 +1764,13 @@ class MachineLimits(Base):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "lots")
         self.assertTrue(any("is not a positive integer" in n for n in out["notes"]))
-        self.assertIn("At most 8 subagents", (self.proj / "CLAUDE.md").read_text())
+        self.assertIn("At most 20 subagents", (self.proj / "CLAUDE.md").read_text())
 
     def test_replace_mode_takes_the_measured_cap(self):  # the user value wins only in combine
         self.write(".claude/settings.json", json.dumps({"env": {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "3"}}))
         self.run_cli("--mode", "replace", "--profile", "minimal")
-        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "8")
-        self.assertIn("At most 8 subagents", (self.proj / "CLAUDE.md").read_text())
+        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")
+        self.assertIn("At most 20 subagents", (self.proj / "CLAUDE.md").read_text())
 
     def test_unreadable_ram_falls_back_to_8_gb_with_a_note(self):
         self.measure.side_effect = REAL_MEASURE  # the real measurement, with RAM unreadable
@@ -1548,13 +1779,13 @@ class MachineLimits(Base):
             code, out = self.run_cli("--profile", "minimal", "--dry-run")
         self.assertEqual(code, 0)
         self.assertEqual((out["machine"]["cores"], out["machine"]["ram_gb"]), (4, 8))
-        self.assertEqual((out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (4, 2))
+        self.assertEqual((out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (20, 2))
         self.assertTrue(any("assumed 8 GB" in n for n in out["notes"]))
 
     def test_unreadable_cpu_count_falls_back_to_1_core(self):
         self.measure.return_value = (None, 16)
         code, out = self.run_cli("--profile", "minimal", "--dry-run")
-        self.assertEqual((out["machine"]["cores"], out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (1, 1, 1))
+        self.assertEqual((out["machine"]["cores"], out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (1, 20, 1))
         self.assertTrue(any("assumed 1 core" in n for n in out["notes"]))
 
     def test_readable_ram_gives_no_fallback_note(self):  # true negative
@@ -1573,7 +1804,7 @@ class MachineLimits(Base):
     def test_human_output_shows_the_machine_line(self):
         code, text, _ = self.run_human("--profile", "minimal", "--dry-run")
         self.assertEqual(code, 0)
-        self.assertIn("Machine: 8 cores, 16 GB RAM → max 8 agents, 4 heavy jobs", text)
+        self.assertIn("Machine: 8 cores, 16 GB RAM → max 20 agents, 4 heavy jobs", text)
 
 
 class SkillClosure(Base):
@@ -1681,10 +1912,22 @@ class Cgroups(Base):
             self.assertEqual(install.available_cpus(), 5)
 
     def test_caps_use_the_named_constants(self):
-        self.assertEqual((install.MAX_AGENTS_CEILING, install.OS_RESERVE_GB, install.GB_PER_HEAVY_JOB, install.GB_PER_AGENT),
-                         (10, 4, 2, 2))
-        with mock.patch.object(install, "GB_PER_HEAVY_JOB", 4), mock.patch.object(install, "MAX_AGENTS_CEILING", 6):
+        self.assertEqual((install.DEFAULT_MAX_AGENTS, install.OS_RESERVE_GB, install.GB_PER_HEAVY_JOB), (20, 4, 2))
+        self.assertFalse(hasattr(install, "MAX_AGENTS_CEILING") or hasattr(install, "GB_PER_AGENT"))
+        with mock.patch.object(install, "GB_PER_HEAVY_JOB", 4), mock.patch.object(install, "DEFAULT_MAX_AGENTS", 6):
             self.assertEqual(install.machine_caps(8, 16), (6, 3))
+
+    def test_agent_cap_never_depends_on_the_machine(self):  # the user's complaint: asked for 10, got 2
+        for cores, ram in ((1, 1), (2, 4), (4, 8), (64, 512)):
+            with self.subTest(cores=cores, ram=ram):
+                self.assertEqual(install.machine_caps(cores, ram)[0], 20)
+        self.measure.return_value = (2, 4)  # the small laptop that used to get 2 agents
+        code, out = self.run_cli("--profile", "minimal")
+        self.assertEqual((code, out["machine"]["max_agents"], out["machine"]["max_heavy_jobs"]), (0, 20, 1))
+        self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text())["env"]["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"], "20")
+        md = (self.proj / "CLAUDE.md").read_text()
+        self.assertIn("At most 20 subagents", md)
+        self.assertIn("When the user asks for N agents, spawn all N in one message.", md)
 
 
 class LocalTime(Base):
@@ -1746,7 +1989,8 @@ class PreviousChoices(Base):
         self.assertIsNone(out["previous"])
         self.run_cli("--profile", "full", "--categories", "agent-platform,product", "--agent-teams")
         code, out = self.run_cli("--profile", "minimal", "--dry-run")
-        self.assertEqual(out["previous"], {"profile": "full", "categories": ["agent-platform", "product"], "agent_teams": True})
+        self.assertEqual(out["previous"], {"profile": "full", "categories": ["agent-platform", "product"], "agent_teams": True,
+                                           "permissions": None})
 
     def test_minimal_probe_names_the_previous_full_profile(self):
         self.run_cli("--profile", "full", "--categories", "agent-platform")
@@ -1917,6 +2161,25 @@ class SetupDoc(unittest.TestCase):
         report = self.text[self.text.index("## 8. Report"):self.text.index("## Rollback")]
         self.assertIn("to restart Claude Code sessions that are already running", report)
         self.assertIn("/add-dir", report)
+
+    def test_permission_mode_question_defaults_to_strict(self):  # E1
+        profile = self.text[self.text.index("## 5. Profile"):self.text.index("## 6. Preview")]
+        self.assertIn("**Strict (Recommended)**", profile)
+        self.assertLess(profile.index("**Strict (Recommended)**"), profile.index("**Ask**"))
+        self.assertLess(profile.index("**Ask**"), profile.index("**Yolo**"))
+        for flag in ("--permissions strict", "--permissions ask", "--permissions yolo"):
+            self.assertIn(flag, profile)
+        self.assertIn("never loosen it", profile)
+        self.assertIn("ccrew.py doctor` exits 0", self.text)
+        self.assertIn("2.1.295 or later", self.text)
+        self.assertNotIn("Cooperative", self.text)
+
+    def test_main_resolves_to_the_newest_release(self):  # E3
+        self.assertIn("git ls-remote --tags --refs --sort=-v:refname <repository> 'v*'", self.text)
+        self.assertIn("Never install the `main` branch itself", self.text)
+        for flag in ("--auto-update auto", "--auto-update notify", "--auto-update off"):
+            self.assertIn(flag, self.text)
+        self.assertIn("put **Off** first and mark it Recommended for question 4", self.text)
 
     def test_exit_6_and_the_lock_are_explained(self):  # M5, m1
         self.assertIn("Exit code 6", self.text)

@@ -2,6 +2,10 @@
 trash/
 CLAUDE.local.md
 .claude/settings.local.json
+.claude/claude-crew.local.json
+.claude/claude-crew/update.json
+.claude/claude-crew/update.lock
+.claude/claude-crew/update.log
 .claude/agent-memory-local/
 .playwright-mcp/
 playwright-report/

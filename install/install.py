@@ -54,6 +54,22 @@ CHECKSUM_FOLDERS = ("agents", "skills", "templates", "install", ".claude-plugin"
 PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the installer never changes text "
                   "outside the claude-crew block. -->\n")
 MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
+GUARD_DIR = "claude-crew"                   # runtime folder in the config dir: the guard hook, ccrew, the CLI catalog
+GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py")
+UPDATE_MARK = "update.py"                   # identifies the updater's SessionStart hook in settings
+UPDATE_STATE = "update.json"                # <runtime>/update.json: policy, repository, last check, last result
+UPDATE_POLICIES = ("auto", "notify", "off")
+UPDATE_HOOK_TIMEOUT_S = 10
+DEFAULT_UPDATE_REPO = "https://github.com/ifundeasy/claude-crew.git"
+GUARD_MARK = "crew_guard.py"                # identifies the guard's hook in settings
+LOCAL_MODE_FILE = "claude-crew.local.json"  # project: .claude/claude-crew.local.json, personal and git-ignored
+GLOBAL_MODE_FILE = "mode.json"              # global: <config>/claude-crew/mode.json
+PERMISSION_MODES = ("strict", "ask", "yolo")
+GUARD_TIMEOUT_S = 10
+# v0.2 wrote these as settings rules. crew-guard covers them in every mode, so an update removes them.
+LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(rm -rf *)", "Bash(git push *)")}
+NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
+                     "ccrew", "curl", "wget"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}
@@ -70,8 +86,9 @@ ROUTING_NEW = ("Route only to agents that are installed (`.claude/agents/` in th
                "in the main session or recommend installing its category.")
 
 # Machine-limit guidance, rendered into the CLAUDE.md "Machine limits" section and the subagent cap in settings.
-MAX_AGENTS_CEILING = 10  # more concurrent subagents than this rarely pays off, whatever the machine
-GB_PER_AGENT = 2         # RAM budget per concurrent subagent session
+DEFAULT_MAX_AGENTS = 20  # Claude Code's own CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS default (env-vars docs, 2026-11-29).
+                         # Subagents run inside the Claude Code process and cost API tokens, not local CPU or RAM,
+                         # so the machine does not bound them; heavy local jobs are what the machine limits.
 OS_RESERVE_GB = 4        # RAM kept free for the operating system and the user's own applications
 GB_PER_HEAVY_JOB = 2     # assumption: one heavy local job (a build, a test suite, a container, a browser) peaks near 2 GB
 ASSUMED_RAM_GB = 8       # used, with a note, when total RAM cannot be read
@@ -367,8 +384,9 @@ def measure_machine():
 
 
 def machine_caps(cores: int, ram_gb: int):
-    """Guidance caps that keep half the CPU and OS_RESERVE_GB of RAM free: (max agents, max heavy jobs)."""
-    max_agents = max(1, min(MAX_AGENTS_CEILING, cores, ram_gb // GB_PER_AGENT))
+    """(max agents, max heavy jobs). Agents: Claude Code's default, whatever the machine. Heavy jobs keep half
+    the CPU and OS_RESERVE_GB of RAM free."""
+    max_agents = DEFAULT_MAX_AGENTS
     max_heavy_jobs = max(1, min(cores // 2, (ram_gb - OS_RESERVE_GB) // GB_PER_HEAVY_JOB))
     return max_agents, max_heavy_jobs
 
@@ -393,7 +411,7 @@ def resolve_machine(prev, max_agents=None, max_heavy_jobs=None):
     """The machine record for this run, and notes about anything assumed or reused.
 
     An override given on the command line is saved in the manifest and reused when the flag is omitted;
-    'auto' clears it back to the measured value.
+    'auto' clears it back to the default (agents) or the measured value (heavy jobs).
     """
     notes = []
     cores, ram_gb = measure_machine()
@@ -403,7 +421,7 @@ def resolve_machine(prev, max_agents=None, max_heavy_jobs=None):
     if ram_gb is None:
         ram_gb = ASSUMED_RAM_GB
         notes.append(f"Total RAM could not be read; assumed {ASSUMED_RAM_GB} GB. "
-                     "Use --max-agents and --max-heavy-jobs to set the limits yourself.")
+                     "Use --max-heavy-jobs to set the heavy-job limit yourself.")
     old = get_as(prev, "machine", dict, {})
     overrides = saved_overrides(old)
     for key, arg in (("max_agents", max_agents), ("max_heavy_jobs", max_heavy_jobs)):
@@ -412,7 +430,7 @@ def resolve_machine(prev, max_agents=None, max_heavy_jobs=None):
         elif arg is not None:
             overrides[key] = arg
         elif key in overrides:
-            notes.append(f"Kept your saved {CAP_FLAGS[key]} {overrides[key]}; pass {CAP_FLAGS[key]} auto for the measured value.")
+            notes.append(f"Kept your saved {CAP_FLAGS[key]} {overrides[key]}; pass {CAP_FLAGS[key]} auto for the default.")
     agents, heavy = machine_caps(cores, ram_gb)
     machine = {"cores": cores, "ram_gb": ram_gb,
                "max_agents": overrides.get("max_agents", agents), "max_heavy_jobs": overrides.get("max_heavy_jobs", heavy),
@@ -612,6 +630,23 @@ class Layout:
         self.agents_dir = self.config / "agents"
         self.skills_dir = self.config / "skills"
         self.manifest = self.config / MANIFEST
+        self.runtime = self.config / GUARD_DIR
+        self.mode_file = self.config / LOCAL_MODE_FILE if scope == "project" else self.runtime / GLOBAL_MODE_FILE
+
+    def guard_command(self) -> str:
+        """The PreToolUse hook command: project installs travel with the repository, global ones use an absolute path."""
+        # -I: isolated mode, so nothing planted next to the guard can be imported. Global installs name the interpreter
+        # by absolute path, so a python3 planted earlier on PATH is never run; a project travels to other machines,
+        # where only `python3` on PATH can be assumed.
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{GUARD_MARK}"'
+        return f'"{hook_python()}" -I "{self.runtime / GUARD_MARK}"'
+
+    def update_command(self) -> str:
+        """The SessionStart hook that checks for releases: never blocks a session (no onFailure block)."""
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{UPDATE_MARK}" --hook'
+        return f'"{hook_python()}" -I "{self.runtime / UPDATE_MARK}" --hook'
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.base).as_posix()
@@ -821,6 +856,10 @@ class Planner:
         self.blocks = {}  # rel -> hash of the managed block as written
         self.owned = {}  # rel -> hash of a catalog file as written by this installer
         self.selected_agents, self.selected_skills = [], []
+        self.permissions = getattr(args, "permissions", None) or get_as(self.prev, "permissions", str)
+        self.update_state = read_update_state(lay)
+        self.update_policy = resolve_update_policy(args, self.update_state)
+        self.update_repo = resolve_update_repo(args, src, self.update_state)
 
     def target(self, path: Path) -> Target:
         return Target(self.lay, path)
@@ -907,13 +946,13 @@ class Planner:
             return  # absent, already in agreement, or the installer's own earlier value
         if not re.fullmatch(r"[1-9][0-9]*", value.strip()):
             self.notes.append(f"{tgt.rel}: {MAX_AGENTS_ENV} is not a positive integer; it was kept, and CLAUDE.md "
-                              f"shows the measured limit {self.machine['max_agents']}.")
+                              f"shows the default limit {self.machine['max_agents']}.")
             return
         cap = int(value)
         self.machine["max_agents"] = cap
         self.machine["overrides"] = dict(sorted(dict(self.machine.get("overrides") or {}, max_agents=cap).items()))
         self.notes.append(f"{tgt.rel}: kept your {MAX_AGENTS_ENV}={cap}; CLAUDE.md uses it and the manifest saves it "
-                          f"as --max-agents {cap} (pass --max-agents auto for the measured value).")
+                          f"as --max-agents {cap} (pass --max-agents auto for the default).")
 
     def plan(self, mode: str, profile: str, categories, agent_teams: bool) -> None:
         if mode == "combine":
@@ -937,6 +976,38 @@ class Planner:
             if not (self.lay.base / ".git").exists():
                 self.notes.append("Not a git repository: the .gitignore entries take effect once git is initialised.")
         self.plan_catalog(mode, profile, categories)
+        self.plan_mode_file()
+        self.plan_update_state()
+
+    def plan_update_state(self) -> None:
+        """update.json: written when the policy or repository changes; the updater's last check and result are kept."""
+        state = dict(self.update_state or {})
+        if state.get("policy") == self.update_policy and state.get("repo") == self.update_repo:
+            return
+        if not self.update_state and self.update_policy == "off" and not getattr(self.args, "auto_update", None):
+            return  # nothing chosen and nothing saved: no file
+        state.update(policy=self.update_policy, repo=self.update_repo)
+        state.setdefault("last_check", None)
+        state.setdefault("last_result", None)
+        tgt = self.target(self.lay.runtime / UPDATE_STATE)
+        self.add(tgt, (json.dumps(state, indent=2) + "\n").encode("utf-8"), f"auto-update {self.update_policy}")
+
+    def plan_mode_file(self) -> None:
+        """The permission mode file, written only for --permissions; the same mode already there is left as it is."""
+        mode = getattr(self.args, "permissions", None)
+        if not mode:
+            return
+        tgt = self.target(self.lay.mode_file)
+        if tgt.data is not None:
+            try:
+                current = json.loads(TextFile(tgt.data, tgt.path).text)
+            except ValueError:
+                current = None
+            if isinstance(current, dict) and current.get("mode") == mode:
+                self.actions.append(Action("unchanged", tgt.rel))
+                return
+        body = {"mode": mode, "set_by": "installer", "set_at": local_iso()}
+        self.add(tgt, (json.dumps(body, indent=2) + "\n").encode("utf-8"), f"permission mode {mode}")
 
     def plan_claude_md(self, mode: str, values: dict) -> None:
         """CLAUDE.md: the managed block, then a section that belongs to the user."""
@@ -972,7 +1043,61 @@ class Planner:
             return
         if self.args.no_agent_teams:
             self.notes.append(AGENT_TEAMS_OFF)
-        self.add(tgt, dump_json(template).encode("utf-8"))
+        self.add(tgt, dump_json(self.finish_settings(tgt, template)).encode("utf-8"))
+
+    def finish_settings(self, tgt: Target, merged: dict) -> dict:
+        """Register the guard hook exactly once, keeping every other hook; after a claude-crew install, drop the v0.2 rules."""
+        out = dict(merged)
+        perms = get_as(out, "permissions", dict)
+        if self.prev and perms is not None:
+            perms, removed = dict(perms), []
+            for kind, legacy in LEGACY_PERMISSIONS.items():
+                items = get_as(perms, kind, list)
+                if items is None:
+                    continue
+                removed += [item for item in items if item in legacy]
+                keep = [item for item in items if item not in legacy]
+                if keep:
+                    perms[kind] = keep
+                else:
+                    del perms[kind]
+            if removed:
+                self.notes.append(f"{tgt.rel}: removed the v0.2 rules {', '.join(removed)}; crew-guard covers them in every mode.")
+            if perms:
+                out["permissions"] = perms
+            else:
+                del out["permissions"]
+        hooks = dict(get_as(out, "hooks", dict, {}))
+        entries = []
+        for entry in get_as(hooks, "PreToolUse", list, []):
+            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
+            if inner is None:
+                entries.append(entry)
+                continue
+            kept = [h for h in inner if not (isinstance(h, dict) and GUARD_MARK in str(h.get("command", "")))]
+            if kept:
+                entries.append(dict(entry, hooks=kept))
+        entries.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.guard_command(),
+                                                   "timeout": GUARD_TIMEOUT_S, "onFailure": "block"}]})
+        hooks["PreToolUse"] = entries
+        starts = []
+        for entry in get_as(hooks, "SessionStart", list, []):
+            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
+            if inner is None:
+                starts.append(entry)
+                continue
+            kept = [h for h in inner if not (isinstance(h, dict) and UPDATE_MARK in str(h.get("command", "")))]
+            if kept:
+                starts.append(dict(entry, hooks=kept))
+        if self.update_policy != "off":
+            starts.append({"matcher": "startup|resume", "hooks": [{"type": "command", "command": self.lay.update_command(),
+                                                                   "timeout": UPDATE_HOOK_TIMEOUT_S}]})
+        if starts:
+            hooks["SessionStart"] = starts
+        else:
+            hooks.pop("SessionStart", None)
+        out["hooks"] = hooks
+        return out
 
     def plan_settings(self, tgt: Target, template: dict, mode: str) -> None:
         tf = TextFile(tgt.data, tgt.path)
@@ -998,6 +1123,7 @@ class Planner:
             merged = skip_allowed(merged, existing, skipped)
         if self.args.no_agent_teams:
             merged = self.drop_agent_teams(tgt, merged)
+        merged = self.finish_settings(tgt, merged)
         if conflicts:
             winner = "kept your" if mode != "replace" else "took the template's"
             self.notes.append(f"{tgt.rel}: {winner} value for " + ", ".join(conflicts) + ".")
@@ -1056,6 +1182,8 @@ class Planner:
                     data = path.read_bytes()
                 files.append((lay.skills_dir / path.relative_to(src.root / "skills"), data))
             units.append((f"skill {skill}", files))
+        guard = src.root / "install" / "guard"
+        units.append(("guard", [(lay.runtime / name, (guard / name).read_bytes()) for name in GUARD_FILES]))
         return units
 
     def plan_units(self, units, prev_files: dict) -> set:
@@ -1119,6 +1247,7 @@ class Planner:
             "profile": profile,
             "categories": categories,
             "agent_teams": agent_teams,
+            "permissions": self.permissions,
             "machine": self.machine,
             "blocks": dict(sorted(self.blocks.items())),
             "files": dict(sorted(self.owned.items())),
@@ -1483,8 +1612,15 @@ def parse_args(argv):
     p.add_argument("--categories", default="", help="comma-separated category ids, or 'all' (profile full)")
     p.add_argument("--agent-teams", action="store_true", default=None, help="enable experimental agent teams in settings.json (kept on later runs)")
     p.add_argument("--no-agent-teams", action="store_true", help="turn agent teams off again (removes the setting the installer wrote)")
-    p.add_argument("--max-agents", metavar="N", help="cap on concurrent subagents; saved for later runs; 'auto' returns to the measured value")
+    p.add_argument("--max-agents", metavar="N", help="cap on concurrent subagents (default 20); saved for later runs; 'auto' returns to the default")
     p.add_argument("--max-heavy-jobs", metavar="N", help="cap on concurrent heavy local jobs; saved for later runs; 'auto' returns to the measured value")
+    p.add_argument("--permissions", choices=PERMISSION_MODES,
+                   help="permission mode for crew-guard: strict (deny changes, deletes, secrets), ask, or yolo; "
+                        "omit to keep the current one (none at all means strict)")
+    p.add_argument("--auto-update", choices=UPDATE_POLICIES,
+                   help="how claude-crew updates itself: auto, notify, or off; saved in <runtime>/update.json; "
+                        "omit it to keep the current policy (off when none was ever chosen)")
+    p.add_argument("--update-repo", metavar="URL", help=argparse.SUPPRESS)
     p.add_argument("--on-conflict", choices=["keep", "replace"], default="keep", help="for agent or skill files, or managed blocks, you modified or wrote yourself")
     p.add_argument("--dry-run", action="store_true", help="print the plan; change nothing (also with --restore)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
@@ -1582,7 +1718,99 @@ def previous_choices(prev):
     if not prev:
         return None
     return {"profile": get_as(prev, "profile", str), "categories": get_as(prev, "categories", list, []),
-            "agent_teams": bool(prev.get("agent_teams", False))}
+            "agent_teams": bool(prev.get("agent_teams", False)), "permissions": get_as(prev, "permissions", str)}
+
+
+def hook_python() -> str:
+    """An absolute Python 3.8+ for the global hook: the system /usr/bin/python3 when it qualifies, else this one."""
+    system = Path("/usr/bin/python3")
+    if system.is_file():
+        try:
+            out = subprocess.run([str(system), "-c", "import sys; print(sys.version_info >= (3, 8))"],
+                                 capture_output=True, text=True, timeout=10)
+            if out.stdout.strip() == "True":
+                return str(system)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return sys.executable
+
+
+def read_update_state(lay: Layout):
+    data = read_bytes(lay.runtime / UPDATE_STATE)
+    if data is None:
+        return None
+    try:
+        state = json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def resolve_update_policy(args, state) -> str:
+    """--auto-update, else the saved policy, else off: an installer run by hand never opts into updates."""
+    chosen = getattr(args, "auto_update", None)
+    if chosen:
+        return chosen
+    saved = (state or {}).get("policy")
+    return saved if saved in UPDATE_POLICIES else "off"
+
+
+def clean_repo(url) -> str:
+    """No credential is ever stored: user:password@ is stripped from an http(s) URL."""
+    url = str(url or "").strip()
+    url = re.sub(r"^(https?://)[^/@\s]+@", r"\1", url)
+    if not url or url.startswith("-") or any(ch.isspace() for ch in url):
+        raise SetupError(f"invalid update repository {url!r}", EXIT_USAGE)
+    return url
+
+
+def resolve_update_repo(args, src, state) -> str:
+    if getattr(args, "update_repo", None):
+        return clean_repo(args.update_repo)
+    if (state or {}).get("repo"):
+        return clean_repo(state["repo"])
+    if (src.root / ".git").exists():
+        try:
+            out = subprocess.run(["git", "-C", str(src.root), "remote", "get-url", "origin"],
+                                 capture_output=True, text=True, timeout=10)
+            if out.returncode == 0 and out.stdout.strip():
+                return clean_repo(out.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return DEFAULT_UPDATE_REPO
+
+
+def permission_summary(args, lay: Layout) -> dict:
+    """The mode this install leaves in effect for its scope, and the file that holds it."""
+    mode, source = getattr(args, "permissions", None), "set now"
+    if not mode:
+        data = read_bytes(lay.mode_file)
+        try:
+            mode = json.loads(data.decode("utf-8-sig")).get("mode") if data is not None else None
+        except (ValueError, AttributeError):
+            mode = None
+        source = "kept" if mode in PERMISSION_MODES else ("inherits the global mode, else strict" if lay.scope == "project" else "default")
+        mode = mode if mode in PERMISSION_MODES else "strict"
+    return {"mode": mode, "source": source, "file": str(lay.mode_file), "hook": lay.guard_command()}
+
+
+def permission_line(summary: dict) -> str:
+    return f"Permissions: {summary['mode']} ({summary['source']}; {summary['file']}) · change with: ccrew mode <strict|ask|yolo>"
+
+
+# Complexity: O(P) PATH lookups for the P programs of the catalog's resource CLIs.
+def detect_clis(root: Path) -> list:
+    """Resource CLIs from the guard catalog that are on PATH (gcloud, kubectl, vault, op, ...)."""
+    try:
+        clis = json.loads((root / "install" / "guard" / "permissions.json").read_text(encoding="utf-8"))["clis"]
+    except (OSError, ValueError, KeyError):
+        return []
+    found = set()
+    for name, spec in clis.items():
+        if name in NOT_RESOURCE_CLIS:
+            continue
+        found.update(p for p in spec.get("programs", []) if "*" not in p and shutil.which(p))
+    return sorted(found)
 
 
 def install_report(args, src: Source, lay: Layout, planner: Planner, run: dict, backup):
@@ -1600,6 +1828,8 @@ def install_report(args, src: Source, lay: Layout, planner: Planner, run: dict, 
         "integrity_checked_files": run["checked"], "machine": run["machine"], "counts": counts,
         "agents": planner.selected_agents, "skills": len(planner.selected_skills), "units": units,
         "notes": planner.notes, "backup": str(backup) if backup else None, "restore": restore_cmd,
+        "permissions": permission_summary(args, lay), "detected_clis": detect_clis(src.root),
+        "auto_update": planner.update_policy,
         "actions": [a.as_dict() for a in planner.actions if a.kind != "unchanged"],
     }
     lines = [
@@ -1607,6 +1837,9 @@ def install_report(args, src: Source, lay: Layout, planner: Planner, run: dict, 
         f"Target: {lay.base}" + ("  (dry run: nothing changed)" if args.dry_run else ""),
         "Integrity: " + (f"{run['checked']} files verified" if run["checked"] else "no SHA256SUMS in source"),
         machine_line(run["machine"]),
+        permission_line(permission_summary(args, lay)),
+        f"Auto-update: {planner.update_policy}" + (" (SessionStart hook registered)" if planner.update_policy != "off" else ""),
+        "CLIs found: " + (", ".join(detect_clis(src.root)) or "none of the catalog's resource CLIs"),
     ]
     if run["profile"] == "full":
         lines.append(f"Agents: {len(planner.selected_agents)} · skills: {len(planner.selected_skills)}")
