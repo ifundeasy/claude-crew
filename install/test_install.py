@@ -1255,6 +1255,25 @@ class Guard(Base):
         self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
 
 
+class CliDetection(unittest.TestCase):
+    """The "CLIs found" line lists only tools that manage resources, never local text or file tools."""
+
+    @unittest.skipUnless(POSIX, "executable bits")
+    def test_only_resource_clis_are_listed(self):
+        with tempfile.TemporaryDirectory() as bin_dir:
+            for name in ("kubectl", "gcloud", "vault", "sort", "uniq", "tree", "service", "yq", "curl", "rm",
+                         "sessions.py", "update.py", "ccrew"):
+                exe = Path(bin_dir) / name
+                exe.write_text("#!/bin/sh\n")
+                exe.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": bin_dir}):
+                self.assertEqual(install.detect_clis(REPO), ["gcloud", "kubectl", "vault"])
+
+    def test_every_excluded_group_exists_in_the_catalog(self):
+        groups = json.loads((REPO / "install/guard/permissions.json").read_text(encoding="utf-8"))["clis"]
+        self.assertEqual(install.NOT_RESOURCE_CLIS - set(groups), set())
+
+
 class AutoUpdate(Base):
     """E3: the update policy file and the SessionStart hook."""
 

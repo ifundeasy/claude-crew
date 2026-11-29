@@ -30,6 +30,27 @@ sys.modules["sessions"] = sessions
 SPEC.loader.exec_module(sessions)
 
 CURRENT_ID = "ffffffff-0000-4000-8000-000000000000"
+HAS_PROC = Path("/proc/self/stat").exists()
+
+# A stand-in for a live Claude Code process: optional child, optional SIGTERM-ignoring, reports "ready <pid> <kid>".
+FAKE_SESSION = """
+import signal, subprocess, sys, time
+if "ignore-term" in sys.argv:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+kid = subprocess.Popen(["sleep", "60"]).pid if "with-child" in sys.argv else 0
+tmp = sys.argv[1] + ".tmp"
+open(tmp, "w").write(f"ready {__import__('os').getpid()} {kid}")
+__import__("os").replace(tmp, sys.argv[1])
+time.sleep(60)
+"""
+# A stand-in for Claude Code's background terminal host: its command line carries the bg-pty-host mark.
+FAKE_HOST = """
+import subprocess, sys, time
+if "extra-host-child" in sys.argv:
+    subprocess.Popen(["sleep", "60"])  # a host that serves something else too must not be stopped
+subprocess.Popen([sys.executable, "-c", sys.argv[2]] + sys.argv[3:]).wait()
+time.sleep(60)
+"""
 TIME_FORMAT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$")
 
 
@@ -134,10 +155,48 @@ class Base(unittest.TestCase):
         (job / "state.json").write_text(json.dumps(state, indent=2) + "\n")
         (job / "timeline.jsonl").write_text('{"t":1}\n')
 
-    def add_live(self, session, pid):
+    def add_live(self, session, pid, proc_start="auto", pid_domain="auto"):
+        """Record pid as session's process, as Claude Code does (procStart, pidDomain)."""
         (self.config / "sessions").mkdir(exist_ok=True)
-        (self.config / "sessions" / f"{pid}.json").write_text(
-            json.dumps({"pid": pid, "sessionId": session, "cwd": str(self.src)}))
+        record = {"pid": pid, "sessionId": session, "cwd": str(self.src)}
+        if proc_start == "auto":
+            proc_start = sessions.start_time(pid) if HAS_PROC else None
+        if proc_start is not None:
+            record["procStart"] = proc_start
+        if pid_domain == "auto":
+            pid_domain = sessions.own_pid_domain()
+        if pid_domain is not None:
+            record["pidDomain"] = pid_domain
+        (self.config / "sessions" / f"{pid}.json").write_text(json.dumps(record))
+
+    def spawn_live(self, session, *flags, **record):
+        """Start a fake live session process and record it; returns (popen, session pid, child pid)."""
+        ready = self.tmp / f"ready-{len(list(self.tmp.glob('ready-*')))}"
+        if "under-host" in flags:
+            argv = [sys.executable, "-c", FAKE_HOST, "bg-pty-host", FAKE_SESSION, str(ready), *flags]
+        else:
+            argv = [sys.executable, "-c", FAKE_SESSION, str(ready), *flags]
+        proc = subprocess.Popen(argv)
+        self.addCleanup(self._reap, proc)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        _, pid, kid = ready.read_text().split()
+        self.add_live(session, int(pid), **record)
+        return proc, int(pid), int(kid)
+
+    @staticmethod
+    def _reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+    @staticmethod
+    def gone(pid, seconds=5.0):
+        deadline = time.monotonic() + seconds
+        while sessions._pid_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return not sessions._pid_running(pid)
 
     # helpers
     def run_cli(self, *argv):
@@ -246,13 +305,16 @@ class ListTests(Base):
         self.assertEqual(len(row["first_prompt"]), sessions.PROMPT_WIDTH)
         self.assertTrue(row["first_prompt"].endswith("..."))
 
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
     def test_status_marks_current_and_live(self):
         self.add_session(self.src, CURRENT_ID)
         self.add_session(self.src, sid(1))
         self.add_session(self.src, sid(2))
-        self.add_live(sid(1), os.getpid())
+        self.add_session(self.src, sid(3))
+        self.spawn_live(sid(1))
+        self.add_live(sid(3), os.getpid())  # this process: the session running the command counts as current
         rows = {s["id"]: s["status"] for s in json.loads(self.run_cli("list", "--dir", self.src, "--json")[1])["sessions"]}
-        self.assertEqual(rows, {CURRENT_ID: "current", sid(1): "live", sid(2): ""})
+        self.assertEqual(rows, {CURRENT_ID: "current", sid(1): "live", sid(2): "", sid(3): "current"})
 
     def test_zero_sessions(self):
         code, out, _ = self.run_cli("list", "--dir", self.src)
@@ -433,17 +495,27 @@ class MoveTests(Base):
         self.assertIn("Restore: python3", out)
         self.assertEqual(len(self.backups()), 1)
 
-    def test_all_moves_every_movable_session_and_skips_current_and_live(self):
+    def test_all_moves_every_session_and_skips_only_the_one_running_the_command(self):
         cur = self.add_session(self.src, CURRENT_ID)
-        live = self.add_session(self.src, sid(3))
-        self.add_live(live, os.getpid())
+        own = self.add_session(self.src, sid(3))
+        self.add_live(own, os.getpid())  # this test process: the session that runs the command
         code, out, _ = self.run_cli("move", "--all", "--from", self.src, "--to", self.dst)
         self.assertEqual(code, 0, out)
         moved = {p.stem for p in self.proj(self.dst).glob("*.jsonl")}
         self.assertEqual(moved, {self.s1, self.s2})
         self.assertIn("skipped", out)
         self.assertTrue((self.proj(self.src) / f"{cur}.jsonl").exists())
-        self.assertTrue((self.proj(self.src) / f"{live}.jsonl").exists())
+        self.assertTrue((self.proj(self.src) / f"{own}.jsonl").exists())
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_all_stops_live_sessions_and_moves_them(self):
+        live = self.add_session(self.src, sid(3))
+        _, pid, _ = self.spawn_live(live)
+        code, out, _ = self.run_cli("move", "--all", "--from", self.src, "--to", self.dst)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.gone(pid))
+        self.assertEqual({p.stem for p in self.proj(self.dst).glob("*.jsonl")}, {self.s1, self.s2, live})
+        self.assertIn(f"stopped  {live}: live session (pid {pid})", out)
 
     def test_many_sessions(self):
         ids = [self.add_session(self.src, sid(100 + n), queue=False) for n in range(40)]
@@ -495,17 +567,130 @@ class MoveTests(Base):
         before = self.state()
         code, _, err = self.move(CURRENT_ID, self.s1)
         self.assertEqual(code, 3)
-        self.assertIn("current session", err)
+        self.assertIn("running this command", err)
         self.assertIn("/cd", err)
         self.assertEqual((self.state(), self.backups()), (before, []))
 
-    def test_live_session_is_refused(self):
-        self.add_live(self.s1, os.getpid())
+    def test_a_live_session_whose_process_runs_this_command_is_refused_not_killed(self):
+        self.add_live(self.s1, os.getpid())  # killing it would kill this very command
         before = self.state()
         code, _, err = self.move(self.s1, self.s2)
         self.assertEqual(code, 3)
-        self.assertIn(f"live (pid {os.getpid()})", err)
+        self.assertIn("running this command", err)
         self.assertEqual(self.state(), before)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_live_session_is_stopped_with_its_children_then_moved(self):
+        proc, pid, kid = self.spawn_live(self.s1, "with-child")
+        code, out, err = self.move(self.s1, self.s2)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.gone(pid) and self.gone(kid))
+        self.assertEqual(proc.wait(timeout=5), -15)  # SIGTERM first
+        self.assertTrue((self.proj(self.dst) / f"{self.s1}.jsonl").exists())
+        self.assertIn(f"stopped  {self.s1}: live session (pid {pid})", out)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_background_pty_host_is_stopped_too(self):
+        host, pid, _ = self.spawn_live(self.s1, "under-host")
+        self.assertEqual(self.move(self.s1)[0], 0)
+        self.assertTrue(self.gone(pid))
+        self.assertIsNotNone(host.wait(timeout=10))
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_a_session_ignoring_sigterm_gets_sigkill(self):
+        proc, pid, _ = self.spawn_live(self.s1, "ignore-term")
+        with mock.patch.object(sessions, "STOP_GRACE_S", 0.3), mock.patch.object(sessions, "STOP_KILL_WAIT_S", 0.3):
+            code, _, err = self.move(self.s1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proc.wait(timeout=5), -9)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_a_session_that_does_not_stop_is_refused_and_nothing_changes(self):
+        _, pid, _ = self.spawn_live(self.s1)
+        before = self.state()
+        with mock.patch.object(sessions, "_signal", lambda pids, sig: None), \
+                mock.patch.object(sessions, "STOP_GRACE_S", 0.2), mock.patch.object(sessions, "STOP_KILL_WAIT_S", 0.2):
+            code, _, err = self.move(self.s1)
+        self.assertEqual(code, 3)
+        self.assertIn("did not stop", err)
+        self.assertTrue(sessions._pid_running(pid))
+        self.assertEqual((self.state(), self.backups()), (before, []))
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_dry_run_lists_the_stop_and_kills_nothing(self):
+        _, pid, _ = self.spawn_live(self.s1)
+        before = self.state()
+        code, out, _ = self.move(self.s1, extra=["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"stop     {self.s1}: live session (pid {pid})", out)
+        self.assertTrue(sessions._pid_running(pid))
+        self.assertEqual(self.state(), before)
+        plan = json.loads(self.move(self.s1, extra=["--dry-run", "--json"])[1])
+        self.assertEqual(plan["stop"], {self.s1: pid})
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_a_reused_pid_is_not_live_and_is_never_killed(self):
+        proc = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(self._reap, proc)
+        self.add_live(self.s1, proc.pid, proc_start="1")  # recorded start time differs: another process
+        self.assertEqual(self.move(self.s1)[0], 0)
+        self.assertIsNone(proc.poll())
+
+    def assert_refused_and_alive(self, proc, *extra):
+        before = self.state()
+        code, _, err = self.move(self.s1, *extra)
+        self.assertEqual(code, 3, err)
+        self.assertIn("cannot be verified", err)
+        self.assertIsNone(proc.poll())
+        self.assertEqual((self.state(), self.backups()), (before, []))
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_without_proc_start_a_live_session_is_refused_not_killed(self):
+        proc, _, _ = self.spawn_live(self.s1, proc_start=None)
+        self.assert_refused_and_alive(proc)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_a_record_from_another_pid_namespace_is_refused_not_killed(self):
+        proc, _, _ = self.spawn_live(self.s1, pid_domain="linux:0000:pid:[1]")
+        self.assert_refused_and_alive(proc)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_without_proc_like_macos_or_windows_a_live_session_is_refused_not_killed(self):
+        proc, _, _ = self.spawn_live(self.s1)
+        with mock.patch.object(sessions, "start_time", return_value=None):
+            self.assert_refused_and_alive(proc)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_all_skips_an_unverifiable_live_session(self):
+        proc, _, _ = self.spawn_live(self.s1, proc_start=None)
+        code, out, _ = self.run_cli("move", "--all", "--from", self.src, "--to", self.dst)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"skipped  {self.s1}", out)
+        self.assertIsNone(proc.poll())
+        self.assertTrue((self.proj(self.src) / f"{self.s1}.jsonl").exists())
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_a_pty_host_that_serves_another_process_is_left_alone(self):
+        host, pid, _ = self.spawn_live(self.s1, "under-host", "extra-host-child")
+        self.assertEqual(self.move(self.s1)[0], 0)
+        self.assertTrue(self.gone(pid))
+        time.sleep(0.2)
+        self.assertIsNone(host.poll())
+
+    def test_a_failed_stop_names_the_sessions_already_stopped(self):
+        store = sessions.Store(self.config)
+        calls = []
+
+        def fake_stop(sid_, pid, record, mine):
+            calls.append(sid_)
+            if len(calls) == 2:
+                raise sessions.SessionsError(f"refused: session {sid_} (pid {pid}) did not stop", 3)
+
+        with mock.patch.object(sessions, "stop_session", fake_stop):
+            with self.assertRaises(sessions.SessionsError) as ctx:
+                sessions.stop_live(store, {self.s1: 11, self.s2: 22})
+        self.assertIn(f"already stopped: {self.s1}", str(ctx.exception))
+        self.assertIn("no session files were changed", str(ctx.exception))
 
     def test_stale_session_file_with_a_dead_pid_is_not_live(self):
         proc = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -676,13 +861,21 @@ class DeleteTests(Base):
         self.assertIn(sid(77), err)
         self.assertTrue((self.proj(self.src) / f"{self.s1}.jsonl").exists())
 
-    def test_current_and_live_are_refused(self):
+    def test_current_is_refused(self):
         self.add_session(self.src, CURRENT_ID)
         self.add_live(self.s2, os.getpid())
         before = self.state()
         self.assertEqual(self.delete(CURRENT_ID)[0], 3)
         self.assertEqual(self.delete(self.s2)[0], 3)
         self.assertEqual(self.state(), before)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_live_session_is_stopped_then_deleted(self):
+        proc, pid, _ = self.spawn_live(self.s2)
+        code, out, err = self.delete(self.s2)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proc.wait(timeout=5), -15)
+        self.assertFalse((self.proj(self.src) / f"{self.s2}.jsonl").exists())
 
     def test_io_error_rolls_back(self):
         before = self.state()
@@ -705,9 +898,13 @@ class DeleteTests(Base):
     def test_module_never_deletes(self):
         source = MODULE_PATH.read_text()
         code_only = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith(("#", '"""')))
-        for forbidden in ("os.remove", "os.unlink", ".unlink(", "rmtree", "os.rmdir", "subprocess"):
+        for forbidden in ("os.remove", "os.unlink", ".unlink(", "rmtree", "os.rmdir", "os.system", "shell=True",
+                          "Popen", "check_output", "check_call"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, code_only)
+        calls = re.findall(r"subprocess\.run\((\[[^\]]*\])", code_only)
+        self.assertTrue(calls)
+        self.assertTrue(all(c.startswith('["ps", ') for c in calls), calls)  # only `ps`, to read the process table
 
 
 class RestoreTests(Base):
@@ -746,11 +943,35 @@ class RestoreTests(Base):
         self.assertIn("Dry run", out)
         self.assertIn("restore  projects/", out)
 
-    def test_restore_refuses_when_the_session_is_live_or_current(self):
+    def test_restore_refuses_when_the_session_runs_the_command(self):
         self.move(self.s1)
         backup = self.backups()[0]
         self.add_live(self.s1, os.getpid())
         self.assertEqual(self.run_cli("restore", backup)[0], 3)
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_restore_checks_the_archive_before_stopping_anything(self):
+        self.move(self.s1)
+        proc, _, _ = self.spawn_live(self.s1)
+        bad = self.tmp / "bad.tar.gz"
+        with tarfile.open(bad, "w:gz") as tar:
+            body = json.dumps({"version": 1, "op": "move", "config": str(self.config), "sessions": [self.s1],
+                               "files": ["../escape"], "created": []}).encode()
+            info = tarfile.TarInfo("MANIFEST.json")
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+        self.assertEqual(self.run_cli("restore", bad)[0], 2)
+        self.assertIsNone(proc.poll())
+
+    @unittest.skipUnless(HAS_PROC, "needs /proc")
+    def test_restore_stops_a_live_session_first(self):
+        self.move(self.s1)
+        backup = self.backups()[0]
+        proc, _, _ = self.spawn_live(self.s1)
+        code, _, err = self.run_cli("restore", backup)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(proc.wait(timeout=5), -15)
+        self.assertTrue((self.proj(self.src) / f"{self.s1}.jsonl").exists())
 
     def test_restore_errors(self):
         self.assertEqual(self.run_cli("restore", self.tmp / "missing.tar.gz")[0], 4)

@@ -68,8 +68,10 @@ PERMISSION_MODES = ("strict", "ask", "yolo")
 GUARD_TIMEOUT_S = 10
 # v0.2 wrote these as settings rules. crew-guard covers them in every mode, so an update removes them.
 LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(rm -rf *)", "Bash(git push *)")}
+# Catalog groups for local tools (files, text, processes, HTTP clients, claude-crew itself): not listed as resource CLIs.
 NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
-                     "ccrew", "curl", "wget"}
+                     "service", "sort", "uniq", "tree", "yq", "shell-builtins", "curl", "wget", "httpie",
+                     "ccrew", "update.py", "sessions.py"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}

@@ -9,15 +9,21 @@
 Claude Code keeps sessions per project folder (<config>/projects/<encoded folder>/), so a session started in
 folder A is not listed when you resume in folder B. `move` relocates sessions and rewrites the project path
 inside them; `delete` moves every artifact of a session to <config>/trash/<stamp>/ (nothing is removed).
-<config> is $CLAUDE_CONFIG_DIR or ~/.claude. The current session ($CLAUDE_CODE_SESSION_ID) and any live session
-(<config>/sessions/<pid>.json with a running pid) are never touched; for the current one use the built-in /cd.
+<config> is $CLAUDE_CONFIG_DIR or ~/.claude. A live session (<config>/sessions/<pid>.json with a running pid) is
+stopped first: SIGTERM to its process, its child processes, and its background pty host, then SIGKILL after
+STOP_GRACE_S seconds. A process is signalled only when its identity is proven: Linux /proc start time equal to the
+recorded procStart, the same pid namespace (pidDomain), and every signal re-checks the start time. A live session
+whose process cannot be proven (no /proc, no procStart, another pid namespace, Windows) is refused as before, or
+skipped with --all. The current session ($CLAUDE_CODE_SESSION_ID, or any session whose process is this command's
+own ancestor) is never stopped: refused, or skipped with --all. --dry-run lists what would be stopped.
 
 Before any change a tar.gz of every file the operation touches is written to
 <config>/backups/sessions-<YYYYMMDD-HHMMSS+HHMM>.tar.gz and the restore command is printed. If a step fails, the
 operation is rolled back from that backup. Writes are atomic (temp file + os.replace). --dry-run prints the exact
 plan and writes nothing. Re-running a finished move or delete is a no-op.
 
-Exit codes: 0 ok, 2 usage, 3 refused (live, current, or already present in the target), 4 not found, 5 I/O error.
+Exit codes: 0 ok, 2 usage, 3 refused (the current session, a live session that did not stop, or already present
+in the target, or a live session whose process cannot be verified), 4 not found, 5 I/O error.
 
 Complexity: time O(B) and space O(L + S), where B is the total bytes of the files a command touches (each is
 streamed line by line, at most twice: once to preview, once to rewrite; the backup is one more pass), L the longest
@@ -36,9 +42,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import tarfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -52,6 +61,13 @@ COPY_CHUNK = 1 << 20
 MANIFEST_NAME = "MANIFEST.json"
 ARC_PREFIX = "files/"
 MANIFEST_VERSION = 1
+
+STOP_GRACE_S = 5.0   # SIGTERM -> SIGKILL
+STOP_KILL_WAIT_S = 2.0
+STOP_POLL_S = 0.05
+PTY_HOST_MARK = "bg-pty-host"  # a background session's terminal host; it serves that one session only
+STAT_STATE, STAT_PPID, STAT_START = 0, 1, 19  # /proc/<pid>/stat fields 3, 4 and 22, counted after "comm)"
+SAME, OTHER, UNKNOWN = "same", "other", "unknown"  # is a pid the process a sessions/<pid>.json recorded?
 
 MOVE, TRASH, REWRITE = "move", "trash", "rewrite"
 DROP = object()  # a line transformer returns DROP to remove the line
@@ -383,7 +399,163 @@ def _pid_running(pid: int) -> bool:
         return True
     except OSError:
         return False
-    return True
+    fields = _stat_fields(pid)
+    return not (fields and fields[STAT_STATE] in ("Z", "X"))  # a zombie has exited; only its parent's wait is left
+
+
+def _stat_fields(pid: int) -> Optional[List[str]]:
+    """/proc/<pid>/stat fields from field 3 on, or None without /proc. The comm field may hold spaces and ')'."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return raw[raw.rfind(")") + 2:].split()
+
+
+def _cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip()
+
+
+def parent_map() -> Dict[int, int]:
+    """pid -> parent pid of every process: /proc on Linux, `ps` elsewhere. O(P) for P processes."""
+    parents: Dict[int, int] = {}
+    proc = Path("/proc")
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            fields = _stat_fields(int(entry.name)) if entry.name.isdigit() else None
+            if fields and len(fields) > STAT_PPID:
+                parents[int(entry.name)] = int(fields[STAT_PPID])
+        return parents
+    try:
+        out = subprocess.run(["ps", "-e", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return parents
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parents[int(parts[0])] = int(parts[1])
+    return parents
+
+
+def ancestors(pid: int, parents: Dict[int, int]) -> Set[int]:
+    """pid and every ancestor of it."""
+    seen: Set[int] = set()
+    while pid > 0 and pid not in seen:
+        seen.add(pid)
+        pid = parents.get(pid, 0)
+    return seen
+
+
+def descendants(pid: int, parents: Dict[int, int]) -> List[int]:
+    """Every process below pid, parents before children. O(P)."""
+    children: Dict[int, List[int]] = {}
+    for child, parent in parents.items():
+        children.setdefault(parent, []).append(child)
+    found: List[int] = []
+    seen, queue = {pid}, deque(children.get(pid, []))
+    while queue:
+        child = queue.popleft()
+        if child not in seen:
+            seen.add(child)
+            found.append(child)
+            queue.extend(children.get(child, []))
+    return found
+
+
+def start_time(pid: int) -> Optional[str]:
+    fields = _stat_fields(pid)
+    return fields[STAT_START] if fields and len(fields) > STAT_START else None
+
+
+def own_pid_domain() -> Optional[str]:
+    """This process's pid domain as Claude Code records it: linux:<machine-id>:pid:[<namespace inode>]."""
+    try:
+        namespace = os.readlink("/proc/self/ns/pid")
+        machine = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return None
+    return f"linux:{machine}:{namespace}"
+
+
+def identity(pid: int, record: Dict[str, Any]) -> str:
+    """SAME when pid provably is the recorded process, OTHER when it provably is not (a reused pid: the file is
+    stale), UNKNOWN when it cannot be told (no /proc, no procStart, another pid namespace)."""
+    domain, ours = record.get("pidDomain"), own_pid_domain()
+    if domain is not None and domain != ours:
+        return UNKNOWN
+    recorded, actual = record.get("procStart"), start_time(pid)
+    if recorded is None or actual is None:
+        return UNKNOWN
+    return SAME if str(recorded) == actual else OTHER
+
+
+def _alive(pid: int, start: str) -> bool:
+    return _pid_running(pid) and start_time(pid) == start
+
+
+def _signal(group: Dict[int, str], sig: int) -> None:
+    """Signal each pid only while it is still the process whose start time was recorded."""
+    for pid, start in group.items():
+        if start_time(pid) != start:
+            continue
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _wait_gone(group: Dict[int, str], seconds: float) -> Dict[int, str]:
+    deadline = time.monotonic() + seconds
+    alive = {p: t for p, t in group.items() if _alive(p, t)}
+    while alive and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+        alive = {p: t for p, t in alive.items() if _alive(p, t)}
+    return alive
+
+
+def _stop_group(pid: int, mine: Set[int]) -> Dict[int, str]:
+    """pid, its descendants, and its pty host when the host serves only this pid: pid -> start time.
+    Never this command or its ancestors. O(P) for P processes."""
+    parents = parent_map()
+    pids = [pid] + descendants(pid, parents)
+    host = parents.get(pid, 0)
+    host_children = [c for c, p in parents.items() if p == host]
+    if host > 1 and host_children == [pid] and PTY_HOST_MARK in _cmdline(host):
+        pids.append(host)
+    group = {}
+    for p in pids:
+        start = start_time(p)
+        if p not in mine and start is not None:
+            group[p] = start
+    return group
+
+
+def stop_session(sid: str, pid: int, record: Dict[str, Any], mine: Set[int]) -> None:
+    """Stop a verified live session: SIGTERM its process (so it can flush its transcript), then its children and
+    its pty host; SIGKILL whatever is left. Raises SessionsError (exit 3) when it cannot be proven or does not stop."""
+    if pid in mine:
+        raise SessionsError(f"refused: session {sid} (pid {pid}) runs this command", EXIT_REFUSED)
+    if identity(pid, record) != SAME:
+        raise SessionsError(f"refused: session {sid} (pid {pid}) is no longer the recorded process", EXIT_REFUSED)
+    group = _stop_group(pid, mine)
+    if pid not in group:
+        return  # exited on its own meanwhile
+    main_only = {pid: group[pid]}
+    _signal(main_only, signal.SIGTERM)
+    _wait_gone(main_only, STOP_GRACE_S)
+    _signal(group, signal.SIGTERM)
+    left = _wait_gone(group, STOP_KILL_WAIT_S)
+    _signal(left, signal.SIGKILL)
+    if _wait_gone(left, STOP_KILL_WAIT_S + STOP_GRACE_S):
+        raise SessionsError(f"refused: session {sid} (pid {pid}) did not stop", EXIT_REFUSED)
 
 
 def _prompt_text(obj: Dict[str, Any]) -> str:
@@ -446,6 +618,15 @@ class Store:
     def __init__(self, config: Path):
         self.config = config
         self.projects = config / "projects"
+        self.records: Dict[int, Dict[str, Any]] = {}  # live pid -> its sessions/<pid>.json
+        self.verified: Set[int] = set()  # live pids whose process identity is proven (may be stopped)
+        self._mine: Optional[Set[int]] = None
+
+    def my_pids(self) -> Set[int]:
+        """This process and its ancestors: a live session among them is the one running this command."""
+        if self._mine is None:
+            self._mine = ancestors(os.getpid(), parent_map())
+        return self._mine
 
     def locate(self, raw: str) -> Tuple[str, Path]:
         """(absolute folder, its project dir). Prefers whichever of realpath/abspath already has stored sessions."""
@@ -475,7 +656,7 @@ class Store:
         return (project / f"{sid}.jsonl").exists() or (project / sid).exists()
 
     def live_ids(self) -> Dict[str, int]:
-        """Session id -> pid for every sessions/<pid>.json whose pid is running."""
+        """Session id -> pid for every sessions/<pid>.json whose pid is running and not provably reused."""
         live: Dict[str, int] = {}
         folder = self.config / "sessions"
         if not folder.is_dir():
@@ -487,12 +668,19 @@ class Store:
                 sid = data["sessionId"]
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-            if isinstance(sid, str) and _pid_running(pid):
-                live[sid] = pid
+            if not (isinstance(sid, str) and isinstance(data, dict) and _pid_running(pid)):
+                continue
+            verdict = identity(pid, data)
+            if verdict == OTHER:
+                continue  # stale file: the pid now belongs to another process
+            live[sid] = pid
+            self.records[pid] = data
+            if verdict == SAME:
+                self.verified.add(pid)
         return live
 
     def status_of(self, sid: str, live: Dict[str, int]) -> str:
-        if sid == os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        if sid == os.environ.get("CLAUDE_CODE_SESSION_ID") or (sid in live and live[sid] in self.my_pids()):
             return "current"
         return "live" if sid in live else ""
 
@@ -539,6 +727,7 @@ class Plan:
     source: str = ""
     target: str = ""
     infos: Dict[str, SessionInfo] = field(default_factory=dict)
+    stop: Dict[str, int] = field(default_factory=dict)  # live session -> pid, stopped before the change
 
 
 def _rewrite(step: Step, write: bool, park: Optional[Callable[[Path], None]]) -> Stats:
@@ -596,18 +785,22 @@ def _valid_ids_hint(missing: List[str], valid: Iterable[str], folder: str) -> st
     return f"unknown session id: {', '.join(missing)}\nvalid ids in {folder}:\n  {shown}"
 
 
-def _refuse_busy(store: Store, ids: List[str], explicit: bool, plan: Plan) -> List[str]:
-    """Drop current and live sessions. Explicit ids are refused (exit 3); with --all they are skipped."""
+def _split_busy(store: Store, ids: List[str], explicit: bool, plan: Plan) -> List[str]:
+    """Drop the current session (explicit ids: exit 3; --all: skipped). Live sessions stay, listed in plan.stop."""
     live = store.live_ids()
     keep, busy = [], {}
     for sid in ids:
         status = store.status_of(sid, live)
         if status == "current":
-            busy[sid] = "is the current session (CLAUDE_CODE_SESSION_ID); use the built-in /cd <path> for it"
-        elif status == "live":
-            busy[sid] = f"is live (pid {live[sid]}); close it first"
-        else:
-            keep.append(sid)
+            busy[sid] = "is the session running this command; it cannot stop itself (use /cd in it to move it)"
+            continue
+        if status == "live" and live[sid] not in store.verified:
+            busy[sid] = (f"is live (pid {live[sid]}) and its process cannot be verified (needs Linux /proc and a "
+                         "recorded procStart in the same pid namespace); close it first")
+            continue
+        if status == "live":
+            plan.stop[sid] = live[sid]
+        keep.append(sid)
     if busy and explicit:
         lines = [f"refused: session {sid} {why}" for sid, why in busy.items()]
         raise SessionsError("\n".join(lines), EXIT_REFUSED)
@@ -634,7 +827,7 @@ def plan_move(store: Store, ids: List[str], all_ids: bool, source: str, target: 
     if conflicts:
         raise SessionsError("refused: already present in the target, nothing moved: " + ", ".join(conflicts),
                             EXIT_REFUSED)
-    todo = _refuse_busy(store, [s for s in wanted if s in in_src], not all_ids, plan)
+    todo = _split_busy(store, [s for s in wanted if s in in_src], not all_ids, plan)
     plan.ids = todo
     live = store.live_ids()
     for sid in todo:
@@ -675,7 +868,7 @@ def plan_delete(store: Store, ids: List[str], source: str) -> Plan:
     if missing:
         raise SessionsError(_valid_ids_hint(missing, in_src, old), EXIT_NOT_FOUND)
     plan.noop = [s for s in wanted if s not in in_src]
-    todo = _refuse_busy(store, [s for s in wanted if s in in_src], True, plan)
+    todo = _split_busy(store, [s for s in wanted if s in in_src], True, plan)
     plan.ids = todo
     live = store.live_ids()
     for sid in todo:
@@ -900,7 +1093,7 @@ def report(plan: Plan, dry_run: bool, as_json: bool, backup: Optional[Path], tra
     if as_json:
         print(json.dumps({
             "op": plan.op, "dry_run": dry_run, "from": plan.source, "to": plan.target or None,
-            "sessions": plan.ids, "already_done": plan.noop, "skipped": plan.skipped,
+            "sessions": plan.ids, "already_done": plan.noop, "skipped": plan.skipped, "stop": plan.stop,
             "steps": [_step_dict(config, s) for s in plan.steps],
             "backup": str(backup) if backup else None,
             "restore_command": _restore_command(backup) if backup else None,
@@ -916,6 +1109,8 @@ def report(plan: Plan, dry_run: bool, as_json: bool, backup: Optional[Path], tra
         print(f"  no-op    {sid}: already {'in the target' if plan.op == 'move' else 'deleted (in trash)'}")
     for sid, why in plan.skipped.items():
         print(f"  skipped  {sid}: {why}")
+    for sid, pid in plan.stop.items():
+        print(f"  {'stop   ' if dry_run else 'stopped'}  {sid}: live session (pid {pid})")
     for step in plan.steps:
         print(_step_text(config, step))
     if dry_run:
@@ -963,15 +1158,42 @@ def cmd_list(ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def stop_live(store: Store, stop: Dict[str, int]) -> None:
+    """Stop every planned live session. A failure names the sessions already stopped; no file has changed yet."""
+    done: List[str] = []
+    for sid, pid in stop.items():
+        try:
+            stop_session(sid, pid, store.records.get(pid, {}), store.my_pids())
+        except SessionsError as err:
+            stopped = f"; already stopped: {', '.join(done)}" if done else ""
+            raise SessionsError(f"{err}{stopped}; no session files were changed", err.code) from err
+        done.append(sid)
+
+
+def plan_and_stop(build: Callable[[Store], Plan], dry_run: bool) -> Plan:
+    """Plan; for a real run stop the live sessions, then plan again on the files they left behind."""
+    store = Store(config_dir())
+    plan = build(store)
+    if dry_run or not plan.stop:
+        return plan
+    stop_live(store, plan.stop)
+    stopped = plan.stop
+    plan = build(Store(config_dir()))
+    if plan.stop:
+        raise SessionsError("refused: still live after stopping: " + ", ".join(plan.stop), EXIT_REFUSED)
+    plan.stop = stopped
+    return plan
+
+
 def cmd_move(ns: argparse.Namespace) -> int:
     if bool(ns.ids) == bool(ns.all):
         raise SessionsError("give session ids or --all, not both and not neither", EXIT_USAGE)
-    plan = plan_move(Store(config_dir()), ns.ids, ns.all, ns.source, ns.target)
+    plan = plan_and_stop(lambda store: plan_move(store, ns.ids, ns.all, ns.source, ns.target), ns.dry_run)
     return run_plan(plan, ns.dry_run, ns.json)
 
 
 def cmd_delete(ns: argparse.Namespace) -> int:
-    plan = plan_delete(Store(config_dir()), ns.ids, ns.source)
+    plan = plan_and_stop(lambda store: plan_delete(store, ns.ids, ns.source), ns.dry_run)
     return run_plan(plan, ns.dry_run, ns.json)
 
 
@@ -982,23 +1204,27 @@ def cmd_restore(ns: argparse.Namespace) -> int:
     if manifest.get("config") != str(config):
         raise SessionsError(f"backup was made for config dir {manifest.get('config')}, this one is {config}",
                             EXIT_USAGE)
-    store = Store(config)
-    live = store.live_ids()
-    busy = [s for s in manifest.get("sessions", []) if store.status_of(s, live)]
-    if busy:
-        raise SessionsError(f"refused: session(s) {', '.join(busy)} are current or live; restore after closing them",
-                            EXIT_REFUSED)
     files = [_safe_dest(config, rel) for rel in manifest["files"]]
     created = [_safe_dest(config, rel) for rel in manifest.get("created", [])]
+    store = Store(config)
+    busy = Plan("restore", config, list(manifest.get("sessions", [])))
+    _split_busy(store, busy.ids, True, busy)
+    if busy.stop and not ns.dry_run:
+        stop_live(store, busy.stop)
+        again = set(Store(config).live_ids()) & set(busy.ids)
+        if again:
+            raise SessionsError("refused: still live after stopping: " + ", ".join(sorted(again)), EXIT_REFUSED)
     clobbered = [p for p in created if os.path.lexists(p)]
     overwritten = [p for p in files if os.path.lexists(p)]
     if ns.json:
-        print(json.dumps({"op": "restore", "dry_run": ns.dry_run, "archive": str(archive),
+        print(json.dumps({"op": "restore", "dry_run": ns.dry_run, "archive": str(archive), "stop": busy.stop,
                           "restore": [_rel(config, p) for p in files],
                           "trash": [_rel(config, p) for p in clobbered]}, indent=2))
     else:
         print(f"{'Plan (dry run)' if ns.dry_run else 'Restoring'}: {manifest.get('op')} backup of "
               f"{len(manifest.get('sessions', []))} session(s) from {archive}")
+        for sid, pid in busy.stop.items():
+            print(f"  {'stop   ' if ns.dry_run else 'stopped'}  {sid}: live session (pid {pid})")
         for p in clobbered:
             print(f"  trash    {_rel(config, p)} (created by that operation)")
         for p in files:
@@ -1039,7 +1265,7 @@ def _list_parser() -> argparse.ArgumentParser:
 def _move_parser() -> argparse.ArgumentParser:
     p = _parser("move", "Move sessions to another project folder and rewrite their project path.")
     p.add_argument("ids", nargs="*", help="session ids (see `list`)")
-    p.add_argument("--all", action="store_true", help="every session of the source folder except current/live ones")
+    p.add_argument("--all", action="store_true", help="every session of the source folder except the one running this command")
     p.add_argument("--from", dest="source", required=True, help="source project folder")
     p.add_argument("--to", dest="target", required=True, help="target project folder (must exist)")
     _flags(p)

@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.3.0 |
+| Version | 0.3.1 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -173,14 +173,16 @@ python3 <config>/claude-crew/sessions.py restore <backup.tar.gz> [--dry-run]
 | `file-history`, `session-env`, `tasks`, `security` (keyed by id) | stay | moved to trash |
 
 Safety:
-- The current session (`$CLAUDE_CODE_SESSION_ID`) and live sessions (`sessions/<pid>.json` with a running pid) are never touched: exit 3. With `--all` they are skipped.
+- A live session (`sessions/<pid>.json` with a running pid) is stopped first: SIGTERM to its process, then its child processes and its background terminal host, SIGKILL after 5 s. `--dry-run` lists it as `stop` and stops nothing.
+- A process is signalled only when its identity is proven: the Linux `/proc` start time equals the recorded `procStart`, the pid namespace (`pidDomain`) is the same, and every signal re-checks the start time, so a reused pid is never hit. A live session that cannot be proven (macOS, Windows, no `procStart`, another pid namespace) is refused as before (exit 3; `--all` skips it): close it first.
+- The session running the command (`$CLAUDE_CODE_SESSION_ID`, or a session whose process is an ancestor of the command) is never stopped: exit 3; `--all` skips it.
 - Before any change, every file the command touches goes into `<config>/backups/sessions-<YYYYMMDD-HHMMSS+HHMM>.tar.gz`, and the restore command is printed. A failed step is rolled back from that backup (exit 5).
 - Nothing is removed: deletes go to the trash. Writes are atomic. `--dry-run` prints the exact plan and writes nothing. Repeating a finished command is a no-op.
-- Exit codes: 0 ok, 2 usage, 3 refused, 4 not found, 5 I/O error.
+- Exit codes: 0 ok, 2 usage, 3 refused (the session running the command, a live session that did not stop or cannot be verified, already in the target), 4 not found, 5 I/O error.
 
 Restore with `python3 <config>/claude-crew/sessions.py restore <backup>`: it puts the backed-up files back and moves what the operation created to the trash; the restore itself writes a backup, so it can be undone.
 
-For the session you are in, use Claude Code's built-in `/cd <path>`; the tool does not touch it.
+To move the session you are in, use Claude Code's built-in `/cd <path>` in it; the tool does not stop the session that runs it.
 
 ## Permission modes
 crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
@@ -654,6 +656,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.1 | 2026-11-29 | `sessions move/delete/restore` stop a live session first (SIGTERM to its process, children, and background terminal host; SIGKILL after 5 s; only when the start time and pid namespace prove the process, re-checked before every signal; otherwise refused as before) instead of refusing it; only the session running the command is refused; the "CLIs found" line no longer lists local tools (sort, tree, uniq, service, ...) |
 | 0.3.0 | 2026-11-29 | Permission modes (strict default, ask, yolo) through one fail-closed PreToolUse hook, crew-guard, with a catalog of 60+ CLI groups, `ccrew mode --local/--global`, and three independent bypass reviews; agent cap 20 whatever the machine, plus a "spawn N" rule; permanent install command (`main/SETUP.md` resolves the newest release) and auto-update (auto, notify, off); `ccrew sessions` and the `session-manager` skill move or delete sessions between project folders, with backup, restore, and `--purge` |
 | 0.2.2 | 2026-11-28 | Work-item tree in the working agreement and `orchestration`: milestone, program, user story or epic, task, sub-task or bug sub-task, each with an owner, Ready, and Done, agreed in a two-round discussion between delivery-program-manager, product-manager, tech-lead, backend-engineer, and qa-engineer. Tests run once per story or epic; tasks run static checks and the build and get a review by another role; defect routing. Wording aligned in 5 agents and 12 skills |
 | 0.2.1 | 2026-11-28 | `SETUP.md` detects an existing global install and recommends the bare minimum for a project; it reminds the user to restart running sessions. README: install scenario for a project on top of a global install, agent and skill precedence, and three known limitations (duplicate working agreement, bare-name collisions with `/add-dir` agents, global reply language) |
