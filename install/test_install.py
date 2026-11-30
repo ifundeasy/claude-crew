@@ -1175,7 +1175,8 @@ class Guard(Base):
         self.assertEqual(hooks["PreToolUse"][0], {"matcher": "Bash", "hooks": [mine]})
         self.assertEqual(len(hooks["PreToolUse"]), 2)  # the empty Edit group is gone, the new guard is added once
         self.assertEqual(len(guard_entries(self.settings())), 1)
-        self.assertEqual(hooks["PostToolUse"], [{"matcher": "*", "hooks": [mine]}])
+        self.assertEqual(hooks["PostToolUse"][0], {"matcher": "*", "hooks": [mine]})  # the user's hook first, then
+        self.assertEqual([e["matcher"] for e in hooks["PostToolUse"]], ["*", "Agent|Task"])  # the agent watchdog
 
     def test_permissions_flag_writes_the_mode_file_and_keeps_an_unchanged_one(self):
         code, out = self.run_cli("--profile", "minimal", "--permissions", "ask")
@@ -1253,6 +1254,38 @@ class Guard(Base):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads((self.proj / ".claude/settings.json").read_text()), {"model": "opus"})
         self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+
+
+class AgentWatchHook(Base):
+    """The PostToolUse hook that reminds the orchestrator to watch its background agents."""
+
+    def posts(self, root=None) -> list:
+        settings = json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+        return settings.get("hooks", {}).get("PostToolUse", [])
+
+    def test_registered_once_never_blocking_and_shipped(self):
+        code, _ = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        [entry] = [e for e in self.posts() if any("agent_watch.py" in h["command"] for h in e["hooks"])]
+        self.assertEqual(entry["matcher"], "Agent|Task")
+        self.assertEqual(entry["hooks"], [{"type": "command", "timeout": 10, "command":
+                                           'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/agent_watch.py" hook'}])
+        self.assertTrue((self.proj / ".claude/claude-crew/agent_watch.py").is_file())
+        self.run_cli()
+        self.assertEqual(len([e for e in self.posts() if any("agent_watch.py" in h["command"] for h in e["hooks"])]), 1)
+
+    def test_the_users_own_post_tool_use_hooks_stay(self):
+        mine = {"matcher": "Edit", "hooks": [{"type": "command", "command": "fmt.sh"}]}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"PostToolUse": [mine]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertEqual(self.posts()[0], mine)
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_global_hook_uses_an_absolute_interpreter(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        [entry] = self.posts(self.home)
+        self.assertTrue(entry["hooks"][0]["command"].startswith(f'"{install.hook_python()}" -I "'))
+        self.assertTrue(entry["hooks"][0]["command"].endswith('agent_watch.py" hook'))
 
 
 class CliDetection(unittest.TestCase):

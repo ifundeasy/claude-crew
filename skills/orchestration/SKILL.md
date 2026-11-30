@@ -18,6 +18,7 @@ You are the orchestrator: the main session that talks to the user, plans, delega
 - An agent's report is a claim until its evidence checks out. Spot-check files, rerun the cheap checks yourself, and send a doubtful result back with the specific gap.
 - No agent reviews or approves its own work. Use another role, or a fresh instance of the same role, for every verdict.
 - Delegate only when it pays. A lookup or a handful of tool calls you can do faster yourself stays with you.
+- Every running agent is suspect until it shows progress. A missing notification is not progress: run the [watchdog](#watchdog) and act the moment it reports.
 - Briefs and results carry secrets by name and location only, never by value.
 - Agents never drive the user's real browser (browser MCP tools) unless the user asks for it. Headless test runners, such as Playwright and Lighthouse, are allowed within the machine limits.
 
@@ -27,7 +28,7 @@ You are the orchestrator: the main session that talks to the user, plans, delega
 3. **Route.** Pick the role for each piece with [routing.md](routing.md), and the number of instances: one per provider, account, source area, engineer, or component when they are independent.
 4. **Brief.** One `work-brief` per agent: goal, context, scope in and out, inputs with paths, acceptance, constraints (data rules, approvals, budgets, environments), the output path, the IDs of agents it may message, and the deadline. Write it for someone who has not seen this conversation.
 5. **Launch.** Start every independent piece in the same turn, up to the machine limits in CLAUDE.md: the subagent cap (`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`) and the heavy-job cap for builds, tests, containers, and browsers. When the user asks for N agents, spawn all N in one message; above the cap, run waves of the cap and say so; never spawn fewer without saying why first. Without such a request, start no more agents than the work needs. Heavy jobs from all agents together share the heavy-job cap: give each brief its share, or sequence the heavy runs. Sequence only real dependencies. Give implementers who change code in parallel an isolated worktree.
-6. **Steer.** Answer agent questions in one batch. Resume a stopped agent with SendMessage instead of replacing it. Retry transient failures; report non-transient ones with options.
+6. **Steer.** Start the [watchdog](#watchdog) in the background as soon as background agents run. Answer agent questions in one batch. Resume a stopped agent with SendMessage instead of replacing it. Retry transient failures; report non-transient ones with options.
 7. **Verify** each result against its acceptance and evidence before you use it.
 8. **Merge** into one deliverable. Resolve contradictions from evidence; escalate real conflicts to the user with options and one Recommendation.
 9. **Gate.** Before anything leaves: deliverables through `quality-compliance-reviewer`; security-relevant changes through a `change-security-review` GO on the exact artifact hash; releases through `release-readiness`.
@@ -56,6 +57,22 @@ Sizes are guidance: a milestone at most about a quarter; a program two to five t
 
 Defects: the author's own failures during a task are work in progress. A defect found by review or the end-of-unit run before acceptance is a bug sub-task of the task that changed the code. A defect found after acceptance, in production (after `incident-response`), or in unchanged code becomes a new bug story or epic: `product-manager` sets its priority and, when its milestone is already accepted, places it in the next one. An accepted story or epic is never reopened. "Programme" in `program-governance` and `delivery-planning` means the whole initiative: its milestones and programs.
 
+## Watchdog
+`agent_watch.py` sits next to the guard: `.claude/claude-crew/` in a project install, `<config>/claude-crew/` in a global one (`<config>` is `$CLAUDE_CONFIG_DIR` or `~/.claude`). It reads the end of each subagent transcript of this session and never changes them.
+
+| Verdict | Meaning | Diagnose | Mitigate |
+|---|---|---|---|
+| stalled | No output for 15 minutes or more (a foreground tool call times out after 10) | The report names the call still waiting for its result; check that process (`ps`, its log or output file) | Hung command: kill that process; the agent gets an error and continues. Waiting for an answer: answer with SendMessage. Nothing pending: SendMessage a nudge with a deadline; still silent at the next report: stop it and re-brief |
+| erroring | The last model turn was an API error, or the last 5 tool results were errors | The report shows the last error | Transient API error: resume with SendMessage. The same failure again and again: stop it, fix the cause (permission, missing input, wrong path or command), re-brief narrower |
+| looping | The same tool call 4 times in a row | The report shows the call | Stop it; re-brief with what it keeps missing, or take that step yourself |
+
+1. **Start.** After launching background agents, run `python3 <runtime>/agent_watch.py wait` with the Bash tool and `run_in_background: true`, unless one already runs. A PostToolUse hook on the Agent tool reminds you; a second watcher exits at once.
+2. **React.** Exit 3 wakes you with a report. Act in the same turn: pick the mitigation above. `status --json` gives detail; never pull a whole transcript into your context.
+3. **Replace when stuck twice.** Stop the agent (TaskStop) and launch a fresh one with a sharper brief, or split its work over smaller agents in parallel. Keep the files it already wrote; tell the new agent where they are.
+4. **Close the loop.** `ack <id>` the agents you keep running (they are reported again only after new output); `ack --all` clears agents orphaned by an earlier process of a resumed session. Restart `wait`, and tell the user in one line: the agent, what was wrong, what you did.
+5. **Exit 0** means no agent runs any more; nothing to do.
+6. **Prevent.** Give every brief a time budget, and have long jobs (builds, test suites, scans) run with their own timeout and log file, so a hang shows as a timeout instead of silence.
+
 ## Patterns
 | Pattern | Flow |
 |---|---|
@@ -75,6 +92,7 @@ Agents pin a model family alias (the latest version) and an effort: `high` for m
 - [ ] Independent pieces ran in parallel; only real dependencies were sequenced.
 - [ ] No agent reviewed its own work.
 - [ ] Every result was checked against its evidence before use.
+- [ ] A watchdog ran while background agents ran; every suspect agent was diagnosed and mitigated, and the user was told.
 - [ ] Every irreversible or outward-facing action had the approval the matrix requires, for that exact artifact.
 - [ ] The user was asked only what evidence and agent discussion could not resolve.
 - [ ] Each story or epic was finished, tested once at the end for what changed, and green before the next began; every task diff was reviewed by another role.
@@ -84,4 +102,5 @@ Agents pin a model family alias (the latest version) and an effort: `high` for m
 - Briefs that lean on conversation context the agent never saw.
 - Serialising independent work, or parallelising pieces that edit the same files without isolation.
 - Forwarding an agent's claims to the user without checking them.
+- Waiting quietly on an agent that stopped making progress, or replacing it without reading why it stalled.
 - Letting an approval for one plan, file, or window cover another.

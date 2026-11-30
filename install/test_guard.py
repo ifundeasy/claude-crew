@@ -540,6 +540,17 @@ class ClassifyBashCatalogTests(GuardTestCase):
     def test_git(self):
         self.check_bash(GIT)
 
+    def test_agent_watch_is_read_and_unknown_verbs_are_unknown(self):
+        self.check_bash([
+            ('python3 ~/.claude/claude-crew/agent_watch.py wait --session abc', R),
+            ('"/usr/bin/python3" "/home/u/.claude/claude-crew/agent_watch.py" status --json', R),
+            ('python3 .claude/claude-crew/agent_watch.py ack a1 b2', R),
+            ('python3 agent_watch.py ack --all', R),
+            ('python3 agent_watch.py --help', R),
+            ('python3 agent_watch.py bogus', U),
+            ('python3 agent_watch.py status && rm -rf /srv/x', D),
+        ])
+
     def test_kubectl(self):
         self.check_bash(KUBECTL)
 
@@ -1105,7 +1116,8 @@ GUARD_FILES = [
     "/p/.claude/claude-crew.local.json", "/home/u/.claude/claude-crew/mode.json", "/home/u/.claude/claude-crew/crew_guard.py",
     "/home/u/.claude/claude-crew/permissions.json", "/home/u/.claude/claude-crew/ccrew.py", "/cfg/claude-crew/mode.json",
     "/cfg/claude-crew/crew_guard.py", "/cfg/claude-crew/permissions.json", "/cfg/claude-crew/ccrew.py",
-    "/a/b/c/d/.claude/claude-crew.local.json",
+    "/a/b/c/d/.claude/claude-crew.local.json", "/home/u/.claude/claude-crew/agent_watch.py",
+    "/cfg/claude-crew/agent_watch.py",
 ]
 SETTINGS_FILES = ["/p/.claude/settings.json", "/p/.claude/settings.local.json", "/home/u/.claude/settings.json",
                   "/home/u/.claude/settings.local.json", "/a/b/.claude/settings.json"]

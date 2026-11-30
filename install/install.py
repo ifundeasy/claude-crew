@@ -55,8 +55,11 @@ PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the instal
                   "outside the claude-crew block. -->\n")
 MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
 GUARD_DIR = "claude-crew"                   # runtime folder in the config dir: the guard hook, ccrew, the CLI catalog
-GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py")
+GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py", "agent_watch.py")
 UPDATE_MARK = "update.py"                   # identifies the updater's SessionStart hook in settings
+WATCH_MARK = "agent_watch.py"               # identifies the agent watchdog's PostToolUse hook in settings
+WATCH_MATCHER = "Agent|Task"                # the subagent tool (Task is its former name)
+WATCH_HOOK_TIMEOUT_S = 10
 UPDATE_STATE = "update.json"                # <runtime>/update.json: policy, repository, last check, last result
 UPDATE_POLICIES = ("auto", "notify", "off")
 UPDATE_HOOK_TIMEOUT_S = 10
@@ -71,7 +74,7 @@ LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(
 # Catalog groups for local tools (files, text, processes, HTTP clients, claude-crew itself): not listed as resource CLIs.
 NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
                      "service", "sort", "uniq", "tree", "yq", "shell-builtins", "curl", "wget", "httpie",
-                     "ccrew", "update.py", "sessions.py"}
+                     "ccrew", "update.py", "sessions.py", "agent_watch.py"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}
@@ -650,6 +653,12 @@ class Layout:
             return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{UPDATE_MARK}" --hook'
         return f'"{hook_python()}" -I "{self.runtime / UPDATE_MARK}" --hook'
 
+    def watch_command(self) -> str:
+        """The PostToolUse hook that reminds the orchestrator to watch its background agents; never blocks."""
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{WATCH_MARK}" hook'
+        return f'"{hook_python()}" -I "{self.runtime / WATCH_MARK}" hook'
+
     def rel(self, path: Path) -> str:
         return path.relative_to(self.base).as_posix()
 
@@ -1048,7 +1057,8 @@ class Planner:
         self.add(tgt, dump_json(self.finish_settings(tgt, template)).encode("utf-8"))
 
     def finish_settings(self, tgt: Target, merged: dict) -> dict:
-        """Register the guard hook exactly once, keeping every other hook; after a claude-crew install, drop the v0.2 rules."""
+        """Register the guard, updater, and agent-watch hooks exactly once, keeping every other hook; after a claude-crew
+        install, drop the v0.2 rules."""
         out = dict(merged)
         perms = get_as(out, "permissions", dict)
         if self.prev and perms is not None:
@@ -1098,6 +1108,18 @@ class Planner:
             hooks["SessionStart"] = starts
         else:
             hooks.pop("SessionStart", None)
+        posts = []
+        for entry in get_as(hooks, "PostToolUse", list, []):
+            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
+            if inner is None:
+                posts.append(entry)
+                continue
+            kept = [h for h in inner if not (isinstance(h, dict) and WATCH_MARK in str(h.get("command", "")))]
+            if kept:
+                posts.append(dict(entry, hooks=kept))
+        posts.append({"matcher": WATCH_MATCHER, "hooks": [{"type": "command", "command": self.lay.watch_command(),
+                                                           "timeout": WATCH_HOOK_TIMEOUT_S}]})
+        hooks["PostToolUse"] = posts
         out["hooks"] = hooks
         return out
 

@@ -165,10 +165,11 @@ GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "-O", "--open-f
 DRY_RUN_VALUES = {"", "client", "server", "true", "all"}
 # The mode and the guard itself: the model must not change them (only the user, through ccrew).
 RUNTIME_FILES = {"crew_guard.py", "ccrew.py", "permissions.json", "mode.json", "update.py", "sessions.py",
-                 "update.json", "update.lock", "update.log"}
-RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py"}
+                 "agent_watch.py", "update.json", "update.lock", "update.log"}
+RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py"}
 GUARD_MARKS = ("/.claude/claude-crew", "claude-crew.local", "claude-crew/mode", "claude-crew/crew_guard",
-               "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions")
+               "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions",
+               "claude-crew/agent_watch")
 SETTINGS_MARKS = (".claude/settings", "managed-settings")
 READ_ONLY = {"cat", "less", "more", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "jq", "ls", "stat",
              "file", "diff", "cmp", "md5sum", "sha256sum", "bat", "batcat", "view", "test", "[", "[["}
@@ -974,7 +975,8 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         return "destroy"
     prog = os.path.basename(prog_token) or prog_token
     key = prog.lower()
-    if key in INTERPRETERS and args and os.path.basename(args[0]).lower() in ("ccrew.py", "install.py", "update.py", "sessions.py"):
+    if key in INTERPRETERS and args and os.path.basename(args[0]).lower() in ("ccrew.py", "install.py", "update.py", "sessions.py",
+                                                                              "agent_watch.py"):
         key, args = os.path.basename(args[0]).lower(), args[1:]
     requested = mode_request_class(key, args, via_xargs)
     if requested is not None:

@@ -5427,6 +5427,39 @@
      ]
     ]
    ]
+  },
+  "agent_watch.py": {
+   "programs": [
+    "agent_watch.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "wait"
+    ],
+    [
+     "read",
+     "hook"
+    ],
+    [
+     "read",
+     "ack"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h"
+     ]
+    ]
+   ]
   }
  }
 }

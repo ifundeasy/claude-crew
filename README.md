@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.3.2 |
+| Version | 0.3.3 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -187,6 +187,24 @@ Safety:
 Restore with `python3 <config>/claude-crew/sessions.py restore <backup>`: it puts the backed-up files back and moves what the operation created to the trash; the restore itself writes a backup, so it can be undone.
 
 To move the session you are in, use Claude Code's built-in `/cd <path>` in it; the tool does not stop the session that runs it.
+
+## Agent watchdog
+
+The orchestrator treats every agent as suspect until it shows progress. `agent_watch.py` (next to the guard) reads the end of each subagent transcript of the current session and flags an agent that has not finished when it:
+
+| Verdict | Trigger |
+|---|---|
+| stalled | no output for 15 minutes or more (`--stall-min`); a foreground tool call times out after 10, so this is never normal progress |
+| erroring | its last model turn was an API error, or its last 5 tool results were errors |
+| looping | the same tool call 4 times in a row |
+
+```
+python3 <config>/claude-crew/agent_watch.py status [--json]      # running agents, suspects (exit 3 when any)
+python3 <config>/claude-crew/agent_watch.py wait                 # in the background: exits 3 on a suspect, 0 when none runs
+python3 <config>/claude-crew/agent_watch.py ack <id>... | --all  # handled: not reported again until it writes again
+```
+
+The installer registers a PostToolUse hook on the Agent tool. When an agent was launched in the background and no watcher runs for the session, the hook tells the orchestrator to start `wait` in the background; the harness wakes the orchestrator when `wait` exits. The `orchestration` skill (Watchdog) and the working agreement say what to do then: diagnose at once, mitigate (answer or nudge the agent, kill its hung command, stop and re-brief it, split its work, or take the step over), ack, restart the watcher, and tell the user. One watcher runs per session; state lives in `~/.cache/claude-crew/agent-watch/`. The hook never blocks a tool call, and the guard classifies `agent_watch.py` as read in every mode.
 
 ## Permission modes
 crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
@@ -600,6 +618,7 @@ claude-crew/
 ├── install/e2e_guard.py         end-to-end check of the guard on real Claude Code (run by hand)
 ├── install/test_update.py       updater tests (local bare repository, no network)
 ├── install/test_sessions.py     session mover tests (fake config folder)
+├── install/test_agent_watch.py  agent watchdog tests (fake config folder)
 ├── install/categories.json      8 categories and their agents
 ├── templates/                   CLAUDE.md, CLAUDE.local.md, project-context.md, global-personal.md, settings, .gitignore entries
 ├── .gitattributes               LF line endings for text; binary rules
@@ -660,6 +679,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.3 | 2026-12-01 | Agent watchdog: `agent_watch.py` flags background agents that are stalled (no output for 15 minutes), erroring, or looping; a PostToolUse hook on the Agent tool makes the orchestrator start it; the working agreement and the `orchestration` skill (Watchdog) say how to diagnose and mitigate |
 | 0.3.2 | 2026-11-30 | `sessions move --map OLD=NEW` (repeatable, longest prefix wins) for a session whose folder is a parent of the folder that moved, or that worked in several folders; without it, paths under a moved subfolder became `<target>/<sub>/...` |
 | 0.3.1 | 2026-11-29 | `sessions move/delete/restore` stop a live session first (SIGTERM to its process, children, and background terminal host; SIGKILL after 5 s; only when the start time and pid namespace prove the process, re-checked before every signal; otherwise refused as before) instead of refusing it; only the session running the command is refused; the "CLIs found" line no longer lists local tools (sort, tree, uniq, service, ...) |
 | 0.3.0 | 2026-11-29 | Permission modes (strict default, ask, yolo) through one fail-closed PreToolUse hook, crew-guard, with a catalog of 60+ CLI groups, `ccrew mode --local/--global`, and three independent bypass reviews; agent cap 20 whatever the machine, plus a "spawn N" rule; permanent install command (`main/SETUP.md` resolves the newest release) and auto-update (auto, notify, off); `ccrew sessions` and the `session-manager` skill move or delete sessions between project folders, with backup, restore, and `--purge` |
