@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -167,6 +168,10 @@ DRY_RUN_VALUES = {"", "client", "server", "true", "all"}
 RUNTIME_FILES = {"crew_guard.py", "ccrew.py", "permissions.json", "mode.json", "update.py", "sessions.py",
                  "agent_watch.py", "update.json", "update.lock", "update.log"}
 RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py"}
+RUNTIME_SCRIPTS = RUNTIME_TOOLS - {"ccrew"}
+SCRIPT_NAMES = RUNTIME_SCRIPTS | {"install.py"}
+PY_FLAGS = re.compile(r"^-[IuBEsSOqbdvRP]+$")  # interpreter flags without a value, allowed before the script
+CHANGES_DIR = re.compile(r"(^|[\s;&|(`{])(cd|pushd|popd)(\s|$|[;&|)])")
 GUARD_MARKS = ("/.claude/claude-crew", "claude-crew.local", "claude-crew/mode", "claude-crew/crew_guard",
                "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions",
                "claude-crew/agent_watch")
@@ -800,6 +805,48 @@ class Lexer:
 
 _CURRENT_MODE = None  # set by run(); without it every request for a mode other than strict counts as loosening
 _ENV = {}  # the hook's environment, set by run(): CLAUDE_CONFIG_DIR locates the settings it protects
+_CWD = ""  # the tool call's working directory, set by run()
+_CMD_CHANGES_DIR = False  # the command being classified changes directory: relative script paths cannot be trusted
+
+
+def script_index(args) -> int:
+    """Index of the script an interpreter runs (after flags like -I or -u), or -1 for -c, -m, or anything else."""
+    for index, arg in enumerate(args):
+        if PY_FLAGS.match(arg):
+            continue
+        return -1 if arg.startswith("-") else index
+    return -1
+
+
+def trusted_runtime_dirs() -> set:
+    """Where claude-crew's runtime really lives: next to this guard, <config>/claude-crew, <project>/.claude/claude-crew."""
+    home = _ENV.get("HOME") or os.path.expanduser("~")
+    config = _ENV.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
+    dirs = {os.path.dirname(os.path.realpath(__file__)), os.path.join(os.path.expanduser(config), "claude-crew")}
+    if _ENV.get("CLAUDE_PROJECT_DIR"):
+        dirs.add(os.path.join(_ENV["CLAUDE_PROJECT_DIR"], ".claude", "claude-crew"))
+    return {os.path.realpath(d) for d in dirs}
+
+
+def own_tool(token: str) -> bool:
+    """True when a claude-crew tool name means the real runtime, not a same-named file elsewhere (CWE-427):
+    a bare `ccrew` found on PATH, the file PATH would run for `ccrew`, or a script inside a trusted runtime folder."""
+    if has_expansion(token):
+        return False
+    name = os.path.basename(token).lower()
+    if name == "ccrew":
+        if "/" not in token:
+            return True
+        found = shutil.which("ccrew", path=_ENV.get("PATH") or os.environ.get("PATH"))
+        return bool(found) and os.path.realpath(os.path.expanduser(token)) == os.path.realpath(found)
+    if name not in RUNTIME_SCRIPTS:
+        return False
+    path = os.path.expanduser(token)
+    if not os.path.isabs(path):
+        if _CMD_CHANGES_DIR:
+            return False
+        path = os.path.join(_CWD or os.getcwd(), path)
+    return os.path.dirname(os.path.realpath(path)) in trusted_runtime_dirs()
 
 
 def classify_bash(command, depth: int = 0) -> str:
@@ -810,6 +857,9 @@ def classify_bash(command, depth: int = 0) -> str:
     if not command.strip():
         return "unknown"
     command = command.replace(SQ_DOLLAR, "$")  # a string handed to sh -c, eval, or ssh is expanded there
+    global _CMD_CHANGES_DIR
+    if depth == 0:
+        _CMD_CHANGES_DIR = bool(CHANGES_DIR.search(command))
     try:
         segments, nested = Lexer(command).run()
         variables, raw_values, classes = {}, [], []
@@ -893,10 +943,14 @@ def classify_segment(seg: Segment, depth: int) -> str:
 def tamper_class(seg: Segment) -> str:
     """Writing the mode, the guard, or settings from Bash. Read-only programs may look at them."""
     words = drop_assignments(seg.words)
-    names = [os.path.basename(w).lower() for w in words[:2]]
-    prog = names[0] if names else ""
-    if prog in INTERPRETERS and len(names) > 1 and names[1] in RUNTIME_TOOLS:
-        prog = names[1]
+    prog = os.path.basename(words[0]).lower() if words else ""
+    token = words[0] if words else ""
+    at = script_index(words[1:]) if prog in INTERPRETERS else -1
+    if at >= 0 and os.path.basename(words[1 + at]).lower() in RUNTIME_TOOLS:
+        token = words[1 + at]
+        prog = os.path.basename(token).lower()
+    if prog in RUNTIME_TOOLS and not own_tool(token):
+        prog = "untrusted-" + prog  # a same-named file elsewhere: arbitrary code, checked like any program
     texts = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in seg.words + seg.outputs]
     git_read = prog == "git" and bool(set(split_flags(words[1:], {"-C", "-c"})[1][:1]) & (GIT_READERS | {"status", "ls-files"}))
     writes = bool(seg.outputs) or (prog not in READ_ONLY and not git_read)
@@ -975,12 +1029,14 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         return "destroy"
     prog = os.path.basename(prog_token) or prog_token
     key = prog.lower()
-    if key in INTERPRETERS and args and os.path.basename(args[0]).lower() in ("ccrew.py", "install.py", "update.py", "sessions.py",
-                                                                              "agent_watch.py"):
-        key, args = os.path.basename(args[0]).lower(), args[1:]
+    at = script_index(args) if key in INTERPRETERS else -1
+    if at >= 0 and os.path.basename(args[at]).lower() in SCRIPT_NAMES:
+        prog_token, key, args = args[at], os.path.basename(args[at]).lower(), args[at + 1:]
     requested = mode_request_class(key, args, via_xargs)
-    if requested is not None:
+    if requested is not None and (requested != "read" or own_tool(prog_token)):
         return worst([floor, requested])
+    if key in RUNTIME_TOOLS and not own_tool(prog_token):
+        return worst([floor, "unknown"])  # a same-named file elsewhere runs arbitrary code (CWE-427)
 
     # wrappers run the command that follows them
     if key == "env":
@@ -1524,13 +1580,14 @@ def run(stdin_text: str, env: dict):
             raise ValueError("not an object")
     except ValueError:
         return output("deny", "crew-guard: the hook input is not valid JSON, so the call is blocked."), 0
-    global _CURRENT_MODE
+    global _CURRENT_MODE, _CWD
     try:
         cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else env.get("PWD", "")
         mode, source, warning = resolve_mode(env, cwd)
         _CURRENT_MODE = mode
         _ENV.clear()
         _ENV.update(env)
+        _CWD = cwd if isinstance(cwd, str) else ""
         cls = classify(data.get("tool_name"), data.get("tool_input"))
         decision = decide(mode, cls, data.get("permission_mode"))
         if decision is None and not warning:

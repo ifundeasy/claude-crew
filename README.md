@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Version | 0.3.3 |
+| Version | 0.3.4 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
 | Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
@@ -204,7 +204,7 @@ python3 <config>/claude-crew/agent_watch.py wait                 # in the backgr
 python3 <config>/claude-crew/agent_watch.py ack <id>... | --all  # handled: not reported again until it writes again
 ```
 
-The installer registers a PostToolUse hook on the Agent tool. When an agent was launched in the background and no watcher runs for the session, the hook tells the orchestrator to start `wait` in the background; the harness wakes the orchestrator when `wait` exits. The `orchestration` skill (Watchdog) and the working agreement say what to do then: diagnose at once, mitigate (answer or nudge the agent, kill its hung command, stop and re-brief it, split its work, or take the step over), ack, restart the watcher, and tell the user. One watcher runs per session; state lives in `~/.cache/claude-crew/agent-watch/`. The hook never blocks a tool call, and the guard classifies `agent_watch.py` as read in every mode.
+The installer registers a PostToolUse hook on the Agent tool. When an agent was launched in the background and no watcher runs for the session, the hook tells the orchestrator to start `wait` in the background; the harness wakes the orchestrator when `wait` exits. The `orchestration` skill (Watchdog) and the working agreement say what to do then: diagnose at once, mitigate (answer or nudge the agent, kill its hung command, stop and re-brief it, split its work, or take the step over), ack, restart the watcher, and tell the user. One watcher runs per session (an `flock` held for its whole life); state lives in `~/.cache/claude-crew/agent-watch/` (mode 0700, a symlink there is refused, files are replaced and never written through a link). Every field the report quotes from a transcript is shortened, stripped of control and format characters, and quoted as data. Polling the agent's own background job is never counted as looping, and a repeated call counts only when its result repeats too. The hook never blocks a tool call, and the guard classifies `agent_watch.py` as read in every mode, but only the copy in the real runtime folder.
 
 ## Permission modes
 crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
@@ -660,6 +660,7 @@ claude-crew/
 At build time all 36 agents were probed: every one resolved to the expected model and saw every skill in its table; the instruction conflicts the probes found were fixed.
 
 ## Known limitations
+- crew-guard trusts claude-crew's own tools (`ccrew`, `sessions.py`, `update.py`, `agent_watch.py`) only in their real place: a bare `ccrew` or the file PATH runs for it, and scripts inside `<config>/claude-crew/`, `<project>/.claude/claude-crew/`, or the guard's own folder. A same-named file anywhere else is classified like any other program, and after a `cd` in the same command a relative path is never trusted.
 - crew-guard reads the command text Claude writes, and shell text can be written in endless ways. It was hardened through three independent bypass reviews, but no text classifier is complete. That is why strict never approves anything and asks about whatever it cannot classify. The guard can't see what a script or interpreter does: `python3 deploy.py`, SQL in a file, or a program that calls `kubectl` itself. In strict those are asked about, and in ask they get Claude Code's normal prompts. Secret detection covers file readers, the Read tool, and MCP path inputs, not every program that can print a file.
 - Facts were verified on 2026-11-28; standards move (for example MITRE ATT&CK v20.1, OWASP Top 10:2025, OWASP Top 10 for LLM Applications 2026, CVSS v4.0, WCAG 2.2, ISO/IEC 27001:2022, NIST SP 800-61 Rev. 3). Re-verify before relying on a version-specific detail.
 - iso.org, EUR-Lex, eCFR, and some national legislation portals block automated reading; citations from them come from secondary sources and are labelled as such.
@@ -679,6 +680,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.4 | 2026-12-01 | Security fixes from the v0.3.3 review: the guard trusts its own tools only in the real runtime folder (a planted `agent_watch.py`, `sessions.py`, `update.py`, or `ccrew` elsewhere was read-class, CWE-427) and reads interpreter flags such as `python3 -I`; the watchdog state cannot be redirected through symlinks (CWE-59), report fields are cleaned and quoted (no forged lines), one watcher per session is enforced with `flock`, polling is not looping, agents without a meta file and very long transcript lines are handled |
 | 0.3.3 | 2026-12-01 | Agent watchdog: `agent_watch.py` flags background agents that are stalled (no output for 15 minutes), erroring, or looping; a PostToolUse hook on the Agent tool makes the orchestrator start it; the working agreement and the `orchestration` skill (Watchdog) say how to diagnose and mitigate |
 | 0.3.2 | 2026-11-30 | `sessions move --map OLD=NEW` (repeatable, longest prefix wins) for a session whose folder is a parent of the folder that moved, or that worked in several folders; without it, paths under a moved subfolder became `<target>/<sub>/...` |
 | 0.3.1 | 2026-11-29 | `sessions move/delete/restore` stop a live session first (SIGTERM to its process, children, and background terminal host; SIGKILL after 5 s; only when the start time and pid namespace prove the process, re-checked before every signal; otherwise refused as before) instead of refusing it; only the session running the command is refused; the "CLIs found" line no longer lists local tools (sort, tree, uniq, service, ...) |

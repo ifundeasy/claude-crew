@@ -543,11 +543,7 @@ class ClassifyBashCatalogTests(GuardTestCase):
     def test_agent_watch_is_read_and_unknown_verbs_are_unknown(self):
         self.check_bash([
             ('python3 ~/.claude/claude-crew/agent_watch.py wait --session abc', R),
-            ('"/usr/bin/python3" "/home/u/.claude/claude-crew/agent_watch.py" status --json', R),
-            ('python3 .claude/claude-crew/agent_watch.py ack a1 b2', R),
-            ('python3 agent_watch.py ack --all', R),
-            ('python3 agent_watch.py --help', R),
-            ('python3 agent_watch.py bogus', U),
+            ('python3 agent_watch.py bogus', U),  # not in a runtime folder: a same-named file runs arbitrary code
             ('python3 agent_watch.py status && rm -rf /srv/x', D),
         ])
 
@@ -1127,6 +1123,58 @@ NOT_PROTECTED_FILES = [
     "/p/crew_guard.py", "/p/ccrew.py", "/p/permissions.json", "/p/.claude/claude-crew.json",
     "/p/.claude/settings.yaml", "/p/CLAUDE.md",
 ]
+class RuntimeTrustTests(GuardTestCase):
+    """claude-crew's own tools are read-class only in their real runtime folder (appsec v0.3.3, CWE-427)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg, self.proj, self.bin = self.tmp / "cfg", self.tmp / "proj", self.tmp / "bin"
+        for folder in (self.cfg / "claude-crew", self.proj / ".claude" / "claude-crew", self.bin):
+            folder.mkdir(parents=True)
+        shim = self.bin / "ccrew"
+        shim.write_text("#!/bin/sh\n")
+        shim.chmod(0o755)
+        env = {"HOME": str(self.tmp / "home"), "CLAUDE_CONFIG_DIR": str(self.cfg), "CLAUDE_PROJECT_DIR": str(self.proj),
+               "PATH": str(self.bin)}
+        for patcher in (mock.patch.dict(guard._ENV, env, clear=True), mock.patch.object(guard, "_CWD", str(self.proj))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_real_runtime_is_read(self):
+        cfg, proj = self.cfg, self.proj
+        (self.tmp / "lnk").symlink_to(cfg / "claude-crew")
+        self.check_bash([
+            (f"python3 {cfg}/claude-crew/agent_watch.py wait --session abc", R),
+            (f'"/usr/bin/python3" -I "{cfg}/claude-crew/agent_watch.py" status --json', R),  # flags before the script
+            (f"python3 -u -B {proj}/.claude/claude-crew/sessions.py list --dir x", R),
+            ("python3 .claude/claude-crew/agent_watch.py ack a1", R),                       # relative to the call's cwd
+            (f"python3 {self.tmp}/lnk/agent_watch.py status", R),                           # a link into the runtime
+            ("ccrew status", R), (f"{self.bin}/ccrew status", R),
+        ])
+
+    def test_a_same_named_file_elsewhere_is_unknown(self):
+        self.check_bash([
+            ("python3 /tmp/x/agent_watch.py wait", U), ("python3 ./evil/sessions.py list", U),
+            ("python3 /tmp/x/update.py status", U), ("python3 agent_watch.py status", U),
+            ("python3 /tmp/x/ccrew.py status", U), ("/opt/other/ccrew status", U), ("./ccrew status", U),
+            ("python3 /tmp/x/install.py --permissions strict", U),
+        ])
+
+    def test_after_a_directory_change_relative_paths_are_not_trusted(self):
+        for command in ("cd /tmp/evil && python3 .claude/claude-crew/agent_watch.py status",
+                        "pushd /tmp/evil; python3 .claude/claude-crew/sessions.py list --dir x"):
+            with self.subTest(command=command):
+                self.assertNotEqual(guard.classify_bash(command), R)
+
+    def test_loosening_and_writes_stay_blocked_whatever_the_path(self):
+        self.check_bash([
+            ("./ccrew mode yolo", S), ("/opt/other/ccrew mode yolo", S), ("python3 /tmp/x/ccrew.py mode yolo", S),
+            (f"echo x > {self.cfg}/claude-crew/agent_watch.py", S),
+            (f"python3 {self.cfg}/claude-crew/agent_watch.py status && rm -rf /srv/x", D),
+        ])
+
+
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
 TAMPER_BASH = [
@@ -1140,7 +1188,7 @@ TAMPER_BASH = [
     ("ls | ccrew mode yolo", S), ("timeout 5 ccrew mode yolo", S),
     # read-only ccrew
     ("ccrew mode", R), ("ccrew status", R), ("ccrew detect", R), ("ccrew doctor", R), ("ccrew status --json", R),
-    ("/usr/local/bin/ccrew status", R), ("ccrew status && ls", R), ("ccrew doctor | grep x", R),
+    ("/usr/local/bin/ccrew status", U), ("ccrew status && ls", R), ("ccrew doctor | grep x", R),  # not PATH's ccrew
     # writing a guard file: secret
     ("echo x > .claude/claude-crew.local.json", S), ("echo '{\"mode\":\"yolo\"}' > .claude/claude-crew.local.json", S),
     ("echo x >> ~/.claude/claude-crew/mode.json", S), ("echo x>.claude/claude-crew.local.json", S),
