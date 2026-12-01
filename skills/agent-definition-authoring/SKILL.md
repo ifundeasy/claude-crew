@@ -24,7 +24,7 @@ description: Design or fix a Claude Code subagent definition — one non-overlap
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max` | Levels depend on the model; an unsupported level falls back to the highest supported below it; `CLAUDE_CODE_EFFORT_LEVEL` overrides |
 | `skills` | Preload | Full content injected at start, first 32 names; skills with `disable-model-invocation: true` cannot be preloaded |
 | `memory` | `project`, `local`, or `user` | First 200 lines or 25 KB of `MEMORY.md` load at start; no effect when auto memory is off |
-| `maxTurns`, `background`, `isolation`, `omitClaudeMd`, `color` | Optional | `isolation: worktree` for isolated edits; `color` is one of red, blue, green, yellow, purple, orange, pink, cyan |
+| `maxTurns`, `background`, `isolation`, `omitClaudeMd`, `color` | Optional | `isolation: worktree` for isolated edits (it creates the worktree in `.claude/worktrees/`; where the working agreement keeps worktrees in `.cache/<YYYYMMDD>_worktrees/`, leave it unset and let the orchestrator pass a worktree path); `color` is one of red, blue, green, yellow, purple, orange, pink, cyan |
 | `hooks`, `mcpServers`, `permissionMode`, `initialPrompt` | Not in plugin agents | Ignored when the agent loads from a plugin; ship hooks in `hooks/hooks.json` and servers in `.mcp.json` |
 
 No per-agent thinking field exists; subagents inherit the session's thinking configuration, and on current models effort is the main control of how much the model reasons.

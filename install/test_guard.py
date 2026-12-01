@@ -547,6 +547,25 @@ class ClassifyBashCatalogTests(GuardTestCase):
             ('python3 agent_watch.py status && rm -rf /srv/x', D),
         ])
 
+    def test_cleanup_dry_run_is_read_and_apply_is_destroy(self):
+        self.check_bash([
+            ('ccrew cleanup', R), ('ccrew cleanup --only docker,cache --json', R), ('ccrew cleanup --help', R),
+            ('ccrew cleanup --apply', D), ('ccrew cleanup --only build --apply', D),
+            ('ccrew cleanup --apply --deps --remove-volume data', D),
+            ('python3 ~/.claude/claude-crew/cleanup.py --only lang', R),
+            ('python3 ~/.claude/claude-crew/cleanup.py --apply', D),
+            ('python3 -I ~/.claude/claude-crew/cleanup.py --keep-days 3 --apply', D),
+            ('python3 /tmp/x/cleanup.py', U),  # not in a runtime folder
+            ('ccrew cleanup && rm -rf /srv/x', D),
+            # a glob expands to a file named like the flag: the worst expansion counts
+            ('ccrew cleanup *pply', D), ('ccrew cleanup [-]-apply', D), ('ccrew cleanup ?-apply', D),
+            ('ccrew cleanup -?apply', D), ('ccrew cleanup --[a]pply', D), ('ccrew cleanup *', D),
+            ('ccrew cleanup --only cache*', R),  # no tested flag fits that glob
+            # any prefix of --apply
+            ('ccrew cleanup --app', D), ('ccrew cleanup --a', D), ('ccrew cleanup --only cache --a', D),
+            ('python3 ~/.claude/claude-crew/cleanup.py --appl', D),
+        ])
+
     def test_kubectl(self):
         self.check_bash(KUBECTL)
 
@@ -1148,6 +1167,8 @@ class RuntimeTrustTests(GuardTestCase):
             (f"python3 {cfg}/claude-crew/agent_watch.py wait --session abc", R),
             (f'"/usr/bin/python3" -I "{cfg}/claude-crew/agent_watch.py" status --json', R),  # flags before the script
             (f"python3 -u -B {proj}/.claude/claude-crew/sessions.py list --dir x", R),
+            (f"python3 {cfg}/claude-crew/cleanup.py --only cache", R),
+            (f"python3 {cfg}/claude-crew/cleanup.py --apply", D),
             ("python3 .claude/claude-crew/agent_watch.py ack a1", R),                       # relative to the call's cwd
             (f"python3 {self.tmp}/lnk/agent_watch.py status", R),                           # a link into the runtime
             ("ccrew status", R), (f"{self.bin}/ccrew status", R),
@@ -1158,7 +1179,7 @@ class RuntimeTrustTests(GuardTestCase):
             ("python3 /tmp/x/agent_watch.py wait", U), ("python3 ./evil/sessions.py list", U),
             ("python3 /tmp/x/update.py status", U), ("python3 agent_watch.py status", U),
             ("python3 /tmp/x/ccrew.py status", U), ("/opt/other/ccrew status", U), ("./ccrew status", U),
-            ("python3 /tmp/x/install.py --permissions strict", U),
+            ("python3 /tmp/x/install.py --permissions strict", U), ("python3 ./evil/cleanup.py --apply", U),
         ])
 
     def test_after_a_directory_change_relative_paths_are_not_trusted(self):
@@ -1170,7 +1191,7 @@ class RuntimeTrustTests(GuardTestCase):
     def test_loosening_and_writes_stay_blocked_whatever_the_path(self):
         self.check_bash([
             ("./ccrew mode yolo", S), ("/opt/other/ccrew mode yolo", S), ("python3 /tmp/x/ccrew.py mode yolo", S),
-            (f"echo x > {self.cfg}/claude-crew/agent_watch.py", S),
+            (f"echo x > {self.cfg}/claude-crew/agent_watch.py", S), (f"echo x > {self.cfg}/claude-crew/cleanup.py", S),
             (f"python3 {self.cfg}/claude-crew/agent_watch.py status && rm -rf /srv/x", D),
         ])
 

@@ -166,15 +166,15 @@ GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "-O", "--open-f
 DRY_RUN_VALUES = {"", "client", "server", "true", "all"}
 # The mode and the guard itself: the model must not change them (only the user, through ccrew).
 RUNTIME_FILES = {"crew_guard.py", "ccrew.py", "permissions.json", "mode.json", "update.py", "sessions.py",
-                 "agent_watch.py", "update.json", "update.lock", "update.log"}
-RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py"}
+                 "agent_watch.py", "cleanup.py", "update.json", "update.lock", "update.log"}
+RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py", "cleanup.py"}
 RUNTIME_SCRIPTS = RUNTIME_TOOLS - {"ccrew"}
 SCRIPT_NAMES = RUNTIME_SCRIPTS | {"install.py"}
 PY_FLAGS = re.compile(r"^-[IuBEsSOqbdvRP]+$")  # interpreter flags without a value, allowed before the script
 CHANGES_DIR = re.compile(r"(^|[\s;&|(`{])(cd|pushd|popd)(\s|$|[;&|)])")
 GUARD_MARKS = ("/.claude/claude-crew", "claude-crew.local", "claude-crew/mode", "claude-crew/crew_guard",
                "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions",
-               "claude-crew/agent_watch")
+               "claude-crew/agent_watch", "claude-crew/cleanup")
 SETTINGS_MARKS = (".claude/settings", "managed-settings")
 READ_ONLY = {"cat", "less", "more", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "jq", "ls", "stat",
              "file", "diff", "cmp", "md5sum", "sha256sum", "bat", "batcat", "view", "test", "[", "[["}
@@ -374,7 +374,43 @@ def rule_holds(rule: Rule, after, args) -> bool:
     return not any(condition_holds(c, after, args) for c in rule.unless)
 
 
+GLOB_TOKEN = re.compile(r"[*?\[]")
+
+
+def glob_flags(entry):
+    """The literal flags an entry's rules test (`--apply`, `-d`), computed once per entry."""
+    if "glob_flags" not in entry:
+        entry["glob_flags"] = sorted({c for r in entry["rules"] for c in r.conds + r.unless
+                                      if c.startswith("-") and not GLOB_TOKEN.search(c)})
+    return entry["glob_flags"]
+
+
 def match_rules(entry, args):
+    """The rule class for a catalog program, as match_literal_rules, with globs resolved to the worst case.
+
+    The shell expands an unquoted glob against file names, so `*pply` or `[-]-apply` becomes `--apply` when a
+    file of that name exists. Each flag the rules test that a glob token can match is tried in its place, and the
+    most severe result wins. O(G * F) extra matches for G glob tokens and F tested flags.
+    """
+    def severity(c):
+        return SEVERITY.get(entry["unknown_verb"] if c is None else c, 1)
+
+    cls, after = match_literal_rules(entry, args)
+    for i, token in enumerate(args):
+        if token == "--":
+            break
+        if not GLOB_TOKEN.search(token):
+            continue
+        for flag in glob_flags(entry):
+            if not fnmatch.fnmatchcase(flag, token):
+                continue
+            alt, alt_after = match_literal_rules(entry, args[:i] + [flag] + args[i + 1:])
+            if alt != "sql" and severity(alt) > severity(cls):
+                cls, after = alt, alt_after
+    return cls, after
+
+
+def match_literal_rules(entry, args):
     """The rule class for a catalog program, or None when no rule applies.
 
     At the earliest position where a phrase matches, rules are tried longest phrase first, then rules with

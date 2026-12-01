@@ -5126,6 +5126,18 @@
     [
      "change",
      "sessions restore"
+    ],
+    [
+     "read",
+     "cleanup"
+    ],
+    [
+     "destroy",
+     "cleanup",
+     [
+      "--apply",
+      "--a*"
+     ]
     ]
    ],
    "verb_at_start": true
@@ -5450,6 +5462,35 @@
     [
      "read",
      "ack"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h"
+     ]
+    ]
+   ]
+  },
+  "cleanup.py": {
+   "programs": [
+    "cleanup.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "read",
+     ""
+    ],
+    [
+     "destroy",
+     "",
+     [
+      "--apply",
+      "--a*"
+     ]
     ],
     [
      "read",

@@ -96,6 +96,7 @@
   "always_skills": [
     "operating-principles",
     "orchestration",
-    "session-manager"
+    "session-manager",
+    "workspace-cleanup"
   ]
 }

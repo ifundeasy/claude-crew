@@ -28,7 +28,7 @@ description: Implement one brief or plan step in a codebase — smallest change,
 11. **Report** with the output template.
 
 ## Working in an isolated worktree
-When the orchestrator provides a git worktree (for example through agent isolation), the worktree is the only place you work.
+When the orchestrator provides a git worktree (usually `.cache/<YYYYMMDD>_worktrees/<name>/` in the project, made with `git worktree add`), the worktree is the only place you work.
 
 | Do | Do not |
 |---|---|

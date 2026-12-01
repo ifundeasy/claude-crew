@@ -4,9 +4,9 @@
 
 | | |
 |---|---|
-| Version | 0.3.4 |
+| Version | 0.3.5 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
-| Skills | 177, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), and `session-manager` (move or delete sessions) |
+| Skills | 178, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), `session-manager` (move or delete sessions), and `workspace-cleanup` (free disk) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
 | Language | English in every file; replies in English, or in the user's language through `CLAUDE.local.md` |
 | Status | Built and verified 2026-11-29 |
@@ -205,6 +205,27 @@ python3 <config>/claude-crew/agent_watch.py ack <id>... | --all  # handled: not 
 ```
 
 The installer registers a PostToolUse hook on the Agent tool. When an agent was launched in the background and no watcher runs for the session, the hook tells the orchestrator to start `wait` in the background; the harness wakes the orchestrator when `wait` exits. The `orchestration` skill (Watchdog) and the working agreement say what to do then: diagnose at once, mitigate (answer or nudge the agent, kill its hung command, stop and re-brief it, split its work, or take the step over), ack, restart the watcher, and tell the user. One watcher runs per session (an `flock` held for its whole life); state lives in `~/.cache/claude-crew/agent-watch/` (mode 0700, a symlink there is refused, files are replaced and never written through a link). Every field the report quotes from a transcript is shortened, stripped of control and format characters, and quoted as data. Polling the agent's own background job is never counted as looping, and a repeated call counts only when its result repeats too. The hook never blocks a tool call, and the guard classifies `agent_watch.py` as read in every mode, but only the copy in the real runtime folder.
+
+## Cleanup
+
+`cleanup.py` (next to the guard; also `ccrew cleanup`) frees disk from what builds, tests, agents, and containers leave behind. It prints a plan and changes nothing without `--apply`; the `workspace-cleanup` skill drives it from a conversation ("cleanup", "free disk").
+
+```
+ccrew cleanup [--only worktrees,branches,build,cache,lang,docker] [--json]   # dry run
+ccrew cleanup --apply                                                        # act on the default plan
+ccrew cleanup --apply --deps --unused-images --remove-volume <name>          # opt-ins: ask first
+```
+
+| Section | Removed by default | Kept and reported |
+|---|---|---|
+| worktrees | Merged into the default branch (or the same tree: squash merge), clean, unlocked, not in use, untouched for a day, inside the project, with its branch; entries whose folder is gone, with their merged branch | Locked, in use, unmerged, uncommitted, holding ignored files that are not build output (a local `.env`), touched within a day, outside the project; a worktree outside `.cache/<YYYYMMDD>_worktrees/` is flagged |
+| branches | Local branches merged into the default branch | Protected names (`main`, `master`, `develop`, `release/*`, ...), checked-out and unmerged branches, every remote branch |
+| build | `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.egg-info`, `.next`, `.turbo`, coverage files, Go test binaries; `dist/`, `build/`, `target/`, `coverage/`, and Go binaries only when git ignores them | Tracked files, nested repositories, symlinks; virtual environments and `node_modules` only with `--deps` |
+| cache | `.cache/` entries untouched for 7 days (`--keep-days`), empty folders; entries untouched for a day and not named `<YYYYMMDD>_<topic>` are moved into that layout | Entries a project file names (tracked or untracked files, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/` instructions), globs in `.cache/KEEP`, entries in use (Linux), holding worktrees, named like a credential or backup, or holding such a file, a mount point, or a git clone (a repository with a remote: reported, removed by hand) |
+| lang | Go build cache above 5 GiB (`--go-cache-limit`) when no Go build runs, golangci-lint cache, `uv cache prune`, `pip cache purge`, `pnpm store prune`; each runs from the filesystem root with its cache folder passed and printed, so no project config redirects it | Go module cache (only with `--deps`); npm cache (reported); a uv folder without `CACHEDIR.TAG` |
+| docker | On local engines: dangling images (`docker image prune -f`), tags older than a repository's newest 2 (`--keep-tags`) and than a day, exited testcontainers, anonymous volumes, compose networks, build cache unused for 24 h | Images a container uses or this project's files pin, named volumes (data), hand-made networks, stopped containers; other unused images unless `--unused-images`; remote engines unless named with `--context` |
+
+Safety: the project sections refuse the filesystem root and the home folder, and skip `build` and `cache` in a folder with no git repository and no project file. Every path is reached again right before it is removed or moved, one folder at a time without following a symlink (Python 3.11+; older versions re-check the resolved path). Worktree and branch removals re-check everything first, with full `refs/heads/` names so a tag cannot stand in for a branch. Git runs without optional locks, signatures, hooks, or fsmonitor, with the repository's own filter drivers disarmed (a worktree whose drivers cannot be disarmed is kept); no git runs inside a clone in `.cache/`. A glob that could expand to `--apply` is classified as destroy. A busy tool is named by program and pid only, never its command line, and every printed name is escaped. Removal is final: only regenerable output and unclaimed scratch qualify, so nothing goes to trash. Docker is machine-wide but local by default: each local engine once, a remote one only with `--context NAME`. Exit codes: 0 ok, 2 usage or an unsafe folder, 5 an action failed (the others still ran).
 
 ## Permission modes
 crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
@@ -605,6 +626,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | `web-app-pentest` | 1 | Test an authorised web application or API against the OWASP Web Security Testing Guide v4.2 and the OWASP… |
 | `web-performance` | 1 | Measure and improve the user-perceived performance of a web front end |
 | `work-brief` | 2 | Write a self-contained implementation brief (handoff contract) for one unit of work |
+| `workspace-cleanup` | 0 | Free disk: build output, language caches, stale `.cache/` scratch, merged worktrees and branches, unused Docker objects (installed with every full profile) |
 
 ## Repository layout
 ```text
@@ -619,6 +641,8 @@ claude-crew/
 ├── install/test_update.py       updater tests (local bare repository, no network)
 ├── install/test_sessions.py     session mover tests (fake config folder)
 ├── install/test_agent_watch.py  agent watchdog tests (fake config folder)
+├── install/test_cleanup.py      cleanup tests (temporary git repositories, fake docker)
+├── install/test_cleanup_qa.py   independent QA tests for cleanup: boundaries, odd names, repository shapes
 ├── install/categories.json      8 categories and their agents
 ├── templates/                   CLAUDE.md, CLAUDE.local.md, project-context.md, global-personal.md, settings, .gitignore entries
 ├── .gitattributes               LF line endings for text; binary rules
@@ -652,7 +676,7 @@ claude-crew/
 |---|---|---|
 | Catalog consistency | `python3 scripts/check-catalog.py` | Every table skill exists; names match folders; required sections and standard lines present; links resolve; no orphan skills; no collision-prone references; skill descriptions of 250 characters or fewer; every `agent-crew:` reference names an existing agent or skill; every agent has a routing row; README agent and skill counts match; no fields plugins ignore. Exits 1 on any issue |
 | Plugin validation | `claude plugin validate .` | Manifest and components load |
-| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 480 tests: installer (194: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed blocks, line endings and BOM, machine limits, guard and update hooks, SETUP.md rules), guard (139, about 4,300 assertions, including every bypass from three appsec reviews), ccrew (22), updater (63, local bare repository), session mover (62) |
+| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 635 tests: installer (199: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed blocks, line endings and BOM, machine limits, guard, update, and watchdog hooks, SETUP.md rules), guard (145, including every bypass from the appsec reviews), ccrew (22), updater (63, local bare repository), session mover (91), agent watchdog (37), cleanup (61 plus 17 independent QA tests: temporary repositories and a fake Docker engine, one negative test per review finding) |
 | Guard end to end | `python3 install/e2e_guard.py` | 14 checks on real Claude Code (claude -p, haiku): each mode with read, destroy, and secret calls; default strict; the model cannot loosen the mode; a broken guard blocks every call; a mode switch reaches a running session |
 | Checksums | `python3 scripts/release.py --check` | `SHA256SUMS` matches the files |
 | Runtime probe | `claude -p --plugin-dir . --model haiku -- "Delegate to agent-crew:<agent> …"` asking for the model used, skills visible, and instruction conflicts | The alias resolves to the newest model, every table skill is visible, no conflicting instructions |
@@ -660,7 +684,7 @@ claude-crew/
 At build time all 36 agents were probed: every one resolved to the expected model and saw every skill in its table; the instruction conflicts the probes found were fixed.
 
 ## Known limitations
-- crew-guard trusts claude-crew's own tools (`ccrew`, `sessions.py`, `update.py`, `agent_watch.py`) only in their real place: a bare `ccrew` or the file PATH runs for it, and scripts inside `<config>/claude-crew/`, `<project>/.claude/claude-crew/`, or the guard's own folder. A same-named file anywhere else is classified like any other program, and after a `cd` in the same command a relative path is never trusted.
+- crew-guard trusts claude-crew's own tools (`ccrew`, `sessions.py`, `update.py`, `agent_watch.py`, `cleanup.py`) only in their real place: a bare `ccrew` or the file PATH runs for it, and scripts inside `<config>/claude-crew/`, `<project>/.claude/claude-crew/`, or the guard's own folder. A same-named file anywhere else is classified like any other program, and after a `cd` in the same command a relative path is never trusted.
 - crew-guard reads the command text Claude writes, and shell text can be written in endless ways. It was hardened through three independent bypass reviews, but no text classifier is complete. That is why strict never approves anything and asks about whatever it cannot classify. The guard can't see what a script or interpreter does: `python3 deploy.py`, SQL in a file, or a program that calls `kubectl` itself. In strict those are asked about, and in ask they get Claude Code's normal prompts. Secret detection covers file readers, the Read tool, and MCP path inputs, not every program that can print a file.
 - Facts were verified on 2026-11-28; standards move (for example MITRE ATT&CK v20.1, OWASP Top 10:2025, OWASP Top 10 for LLM Applications 2026, CVSS v4.0, WCAG 2.2, ISO/IEC 27001:2022, NIST SP 800-61 Rev. 3). Re-verify before relying on a version-specific detail.
 - iso.org, EUR-Lex, eCFR, and some national legislation portals block automated reading; citations from them come from secondary sources and are labelled as such.
@@ -680,6 +704,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.5 | 2026-12-01 | `ccrew cleanup` and the `workspace-cleanup` skill: a dry-run-first sweep of build output (Go, Python, JavaScript), language caches (Go, golangci-lint, uv, pip, pnpm), `.cache/` scratch (stale entries removed, entries a project file names or `.cache/KEEP` lists kept, the rest moved into `<YYYYMMDD>_<topic>/`), merged worktrees and local branches, and unused Docker images, anonymous volumes, compose networks, and build cache; named volumes are only listed. The guard classifies the dry run as read and `--apply` as destroy. The working agreement places git worktrees in `.cache/<YYYYMMDD>_worktrees/<name>/` |
 | 0.3.4 | 2026-12-01 | Security fixes from the v0.3.3 review: the guard trusts its own tools only in the real runtime folder (a planted `agent_watch.py`, `sessions.py`, `update.py`, or `ccrew` elsewhere was read-class, CWE-427) and reads interpreter flags such as `python3 -I`; the watchdog state cannot be redirected through symlinks (CWE-59), report fields are cleaned and quoted (no forged lines), one watcher per session is enforced with `flock`, polling is not looping, agents without a meta file and very long transcript lines are handled |
 | 0.3.3 | 2026-12-01 | Agent watchdog: `agent_watch.py` flags background agents that are stalled (no output for 15 minutes), erroring, or looping; a PostToolUse hook on the Agent tool makes the orchestrator start it; the working agreement and the `orchestration` skill (Watchdog) say how to diagnose and mitigate |
 | 0.3.2 | 2026-11-30 | `sessions move --map OLD=NEW` (repeatable, longest prefix wins) for a session whose folder is a parent of the folder that moved, or that worked in several folders; without it, paths under a moved subfolder became `<target>/<sub>/...` |

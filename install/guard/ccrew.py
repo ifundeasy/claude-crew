@@ -11,6 +11,8 @@
     ccrew update policy auto|notify|off     how claude-crew updates itself
     ccrew sessions list|move|delete|restore ...   move or delete Claude Code sessions between project folders
     ccrew sessions delete ID --from DIR --purge   delete for good: no backup, no trash (only when asked)
+    ccrew cleanup [--only ...] [--apply]    remove build output, stale .cache scratch, merged worktrees and branches,
+                                            language caches, unused Docker objects (dry run without --apply)
     ccrew install-shim [--bin DIR]          put a `ccrew` command in ~/.local/bin
 
 The guard lets Claude tighten the mode but never loosen it: run a looser `ccrew mode` yourself, in a terminal or
@@ -337,6 +339,12 @@ def cmd_sessions(args) -> int:
     return 0
 
 
+def cmd_cleanup(args) -> int:
+    """Pass-through to cleanup.py."""
+    import cleanup  # noqa: E402  (next to this file)
+    return cleanup.main(list(args.rest))
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="ccrew", description="claude-crew: permission mode, CLI detection, guard checks.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -355,12 +363,18 @@ def parse_args(argv):
     u.add_argument("policy", nargs="*", help="`policy auto|notify|off` changes the update policy")
     ss = sub.add_parser("sessions", help="move or delete sessions (see `ccrew sessions --help`)", add_help=False)
     ss.add_argument("rest", nargs=argparse.REMAINDER)
+    c = sub.add_parser("cleanup", help="remove build output, scratch, merged worktrees, unused Docker objects "
+                                       "(see `ccrew cleanup --help`)", add_help=False)
+    c.add_argument("rest", nargs=argparse.REMAINDER)
     i = sub.add_parser("install-shim", help="write a `ccrew` command")
     i.add_argument("--bin", default="~/.local/bin")
     return p.parse_args(argv)
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["cleanup"]:  # its options come first, which argparse.REMAINDER does not capture
+        return cmd_cleanup(argparse.Namespace(rest=argv[1:]))
     args = parse_args(argv)
     handler = {"mode": cmd_mode, "status": cmd_status, "detect": cmd_detect, "doctor": cmd_doctor,
                "install-shim": cmd_install_shim, "update": cmd_update, "sessions": cmd_sessions}[args.command]

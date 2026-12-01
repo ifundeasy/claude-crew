@@ -55,7 +55,8 @@ PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the instal
                   "outside the claude-crew block. -->\n")
 MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
 GUARD_DIR = "claude-crew"                   # runtime folder in the config dir: the guard hook, ccrew, the CLI catalog
-GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py", "agent_watch.py")
+GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py", "agent_watch.py",
+               "cleanup.py")
 UPDATE_MARK = "update.py"                   # identifies the updater's SessionStart hook in settings
 WATCH_MARK = "agent_watch.py"               # identifies the agent watchdog's PostToolUse hook in settings
 WATCH_MATCHER = "Agent|Task"                # the subagent tool (Task is its former name)
@@ -74,7 +75,7 @@ LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(
 # Catalog groups for local tools (files, text, processes, HTTP clients, claude-crew itself): not listed as resource CLIs.
 NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
                      "service", "sort", "uniq", "tree", "yq", "shell-builtins", "curl", "wget", "httpie",
-                     "ccrew", "update.py", "sessions.py", "agent_watch.py"}
+                     "ccrew", "update.py", "sessions.py", "agent_watch.py", "cleanup.py"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}

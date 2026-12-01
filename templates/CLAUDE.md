@@ -64,7 +64,8 @@ Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM.
 
 ## Files
 - Temporary files (scratch, downloads, logs, generated plans, screenshots) go in the project's `.cache/<YYYYMMDD>_<topic>/`, never in system temp directories. `.cache/` must be git-ignored; if it is not, add it or tell the user.
-- Never delete with `rm`. Move the file to the project's `trash/<YYYYMMDD-HHMMSS+HHMM>/` (local time with its offset), keeping its relative path. `trash/` must be git-ignored; the user empties it.
+- Never delete with `rm`. Move the file to the project's `trash/<YYYYMMDD-HHMMSS+HHMM>/` (local time with its offset), keeping its relative path. `trash/` must be git-ignored; the user empties it. The exception is a cleanup the user asks for: the `workspace-cleanup` skill removes regenerable output, stale `.cache/` scratch, and unused Docker objects for good.
+- Git worktrees go in the project's `.cache/<YYYYMMDD>_worktrees/<name>/`, never in sibling folders (`../<repo>-*`) or `.claude/worktrees/`. Create them with `git worktree add` and give agents the path, instead of the Agent tool's `isolation: "worktree"` (which uses `.claude/worktrees/`). Remove a worktree once its branch is merged.
 - Never read, print, or commit secret values (`.env`, keys, tokens). Refer to a secret by its location only.
 
 ## Formats
