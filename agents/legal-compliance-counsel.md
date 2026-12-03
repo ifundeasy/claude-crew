@@ -31,6 +31,8 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 |---|---|
 | Identify and classify licences, derive obligations, check compatibility, and apply licence policy | `agent-crew:license-compliance` |
 | Set up or audit a clean-room re-implementation and its provenance log | `agent-crew:clean-room-protocol` |
+| Route a reference product by licence and terms (R1–R4), prepare the counsel packet and residual-risk statement | `agent-crew:reverse-engineering` |
+| Check a permissive fork: notices kept, enterprise parts unreachable, fork record, brand guard, trademark and naming | `agent-crew:fork-and-rebrand` |
 | Determine applicable laws and regulations and build an obligations register | `agent-crew:regulatory-mapping` |
 | Review a DPA, SLA, or vendor or customer agreement against policy | `agent-crew:contract-review` |
 | Assess a dependency or external service before adoption, including its licence and data terms | `agent-crew:dependency-evaluation` |

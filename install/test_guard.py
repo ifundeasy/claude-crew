@@ -566,6 +566,16 @@ class ClassifyBashCatalogTests(GuardTestCase):
             ('python3 ~/.claude/claude-crew/cleanup.py --appl', D),
         ])
 
+    def test_progress_is_always_read(self):
+        self.check_bash([
+            ('ccrew progress', R), ('ccrew progress --json', R), ('ccrew progress M1.P2 --dir . --json', R),
+            ('ccrew progress --plan plan/README.md', R), ('ccrew progress --help', R), ('ccrew progress *', R),
+            ('python3 ~/.claude/claude-crew/progress.py --json', R),
+            ('python3 -I ~/.claude/claude-crew/progress.py M1 --dir x', R),
+            ('python3 /tmp/x/progress.py --json', U),  # not in a runtime folder
+            ('ccrew progress && rm -rf /srv/x', D),
+        ])
+
     def test_kubectl(self):
         self.check_bash(KUBECTL)
 
@@ -1169,6 +1179,8 @@ class RuntimeTrustTests(GuardTestCase):
             (f"python3 -u -B {proj}/.claude/claude-crew/sessions.py list --dir x", R),
             (f"python3 {cfg}/claude-crew/cleanup.py --only cache", R),
             (f"python3 {cfg}/claude-crew/cleanup.py --apply", D),
+            (f"python3 {cfg}/claude-crew/progress.py --json", R),
+            (f"python3 {proj}/.claude/claude-crew/progress.py M1 --dir x", R),
             ("python3 .claude/claude-crew/agent_watch.py ack a1", R),                       # relative to the call's cwd
             (f"python3 {self.tmp}/lnk/agent_watch.py status", R),                           # a link into the runtime
             ("ccrew status", R), (f"{self.bin}/ccrew status", R),
@@ -1180,6 +1192,7 @@ class RuntimeTrustTests(GuardTestCase):
             ("python3 /tmp/x/update.py status", U), ("python3 agent_watch.py status", U),
             ("python3 /tmp/x/ccrew.py status", U), ("/opt/other/ccrew status", U), ("./ccrew status", U),
             ("python3 /tmp/x/install.py --permissions strict", U), ("python3 ./evil/cleanup.py --apply", U),
+            ("python3 ./evil/progress.py --json", U),
         ])
 
     def test_after_a_directory_change_relative_paths_are_not_trusted(self):
@@ -1192,6 +1205,7 @@ class RuntimeTrustTests(GuardTestCase):
         self.check_bash([
             ("./ccrew mode yolo", S), ("/opt/other/ccrew mode yolo", S), ("python3 /tmp/x/ccrew.py mode yolo", S),
             (f"echo x > {self.cfg}/claude-crew/agent_watch.py", S), (f"echo x > {self.cfg}/claude-crew/cleanup.py", S),
+            (f"echo x > {self.cfg}/claude-crew/progress.py", S),
             (f"python3 {self.cfg}/claude-crew/agent_watch.py status && rm -rf /srv/x", D),
         ])
 

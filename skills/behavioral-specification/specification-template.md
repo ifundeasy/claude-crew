@@ -7,10 +7,11 @@
 | Surfaces and parity-matrix rows | UI / API / CLI / file format / integration; `<ROW-ID>`, … |
 | Observation window | YYYY-MM-DD to YYYY-MM-DD |
 | Authorised instances and account roles | |
+| Route and source tier | R1–R4 (`reverse-engineering`); strict or ordered source reading (approval reference) |
 | Approved interface list | Version, date, approver role |
 | Sources register and observation log | Paths; ID prefix |
 | Author | Specification team member ID |
-| Statement | Behaviour only, written from public documentation and observation on authorised instances. No reference source, decompiled code, confidential material, or implementation code was consulted. |
+| Clean-room statement | Behaviour only. Inputs actually used: ladder rungs <list> and source IDs <list>; tier <strict / ordered source reading>; read exceptions <none / decision ID>. Not consulted: decompiled code, confidential material, source-available or enterprise parts, our implementation<, reference source (strict tier)>. Notes: <rungs that gave nothing, areas observed once, figures marked comparison only, simulated rows> |
 
 ## 1. Scope
 - In scope:
@@ -49,21 +50,27 @@ stateDiagram-v2
 |---|---|---|---|---|
 
 ## 6. Errors
-| Condition | Observable response (class, status, code from the approved list) | Meaning of the message (paraphrased) | Partial effects | Recovery | Observation IDs |
-|---|---|---|---|---|---|
+| Condition | Observable response (class, status, code from the approved list) | Message location (never quoted) | Meaning of the message (paraphrased) | Partial effects | Recovery | Observation IDs |
+|---|---|---|---|---|---|---|
 
 ## 7. Limits, defaults, and timing
-| Item | Documented value (source ID) | Observed value | At the limit | Just over | Timing: n, median, range | Observation IDs |
-|---|---|---|---|---|---|---|
+| Item | Documented value (source ID) | Observed value | Comparison-only value and who sets ours | At the limit | Just over | Timing: n, median, range | Observation IDs |
+|---|---|---|---|---|---|---|---|
 
 ## 8. Side effects
 | Trigger | Effect | Where observed | Delay (n, median, range) | Observation IDs |
 |---|---|---|---|---|
 
-## 9. Unknowns and contradictions
+## 9. UI measurement record
+Method: browser and version, how computed values were read, fixture, clock, locale, time zone, repeats.
+
+| Surface and state | Viewport (CSS px) | Theme | Pixel ratio | Element (own words) | Measured values (size, position, spacing, type, colour, motion) | n, median, range | Simulated | Observation IDs |
+|---|---|---|---|---|---|---|---|---|
+
+## 10. Unknowns and contradictions
 | ID | Question or contradiction | Why it matters to implementers | Cheapest observation to resolve | Blocks implementation |
 |---|---|---|---|---|
 
-## 10. Change history
+## 11. Change history
 | Version | Date | Change | Reference version | Gate decision and SHA-256 (gatekeeper) |
 |---|---|---|---|---|

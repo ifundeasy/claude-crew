@@ -36,6 +36,7 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Compare competitors, alternatives, and prior art | `agent-crew:competitive-analysis` |
 | Assess an initiative's viability with costs, benefits, and ROI | `agent-crew:business-case` |
 | Decide parity scope and deviations against a reference product | `agent-crew:parity-matrix` |
+| Scope a reimplementation or parity product: licence route, union baseline, commercial-readiness rows, parity claims | `agent-crew:reverse-engineering` |
 | Prioritise a backlog or a set of initiatives | `agent-crew:backlog-prioritization` |
 | Build or update an outcome-based roadmap | `agent-crew:roadmap-planning` |
 | Slice scope into releases with a user story map | `agent-crew:story-mapping` |

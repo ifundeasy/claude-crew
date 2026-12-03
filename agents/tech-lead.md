@@ -38,6 +38,8 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Answer a technical unknown with a time-boxed experiment | `agent-crew:technical-spike` |
 | Decide whether to adopt a library, framework, tool, or service | `agent-crew:dependency-evaluation` |
 | Plan a schema, data, or system migration | `agent-crew:migration-planning` |
+| Plan a reimplementation, fork, port, or parity effort: route, backend contract, gates before code, bottom-up sizing, fork versus rebuild | `agent-crew:reverse-engineering` |
+| Set up or bump a permissive fork: fork record, R3 removal, rebrand, patch maintenance | `agent-crew:fork-and-rebrand` |
 | Estimate work in ranges and sequence it | `agent-crew:delivery-planning` |
 | Identify and treat technical risks | `agent-crew:risk-assessment` |
 | Choose between approaches and record the decision | `agent-crew:decision-record` |

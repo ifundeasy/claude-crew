@@ -35,6 +35,7 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Work out what a diff can break and choose the minimal sufficient regression set | `agent-crew:regression-impact-analysis` |
 | Detect, classify, quarantine, and fix flaky tests | `agent-crew:flaky-test-triage` |
 | Give a verdict per acceptance criterion with evidence, and an overall verdict | `agent-crew:acceptance-verification` |
+| Verify a reimplementation: side-by-side walk, parity-floor definition of done, no claim for deferred rows | `agent-crew:reverse-engineering` |
 | Model, run, and analyse load, stress, soak, spike, and breakpoint tests on an approved environment | `agent-crew:load-testing` |
 | Write or fix unit, integration, and contract tests; make tests deterministic | `agent-crew:automated-testing` |
 | Select critical journeys and write or stabilise browser end-to-end tests | `agent-crew:e2e-testing` |

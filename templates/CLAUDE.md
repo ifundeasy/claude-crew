@@ -60,6 +60,7 @@ Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM.
 - No code smells: duplication, long functions, deep nesting, god objects, magic numbers, dead or commented-out code, flag arguments, leaky abstractions.
 - Modular and reusable: one responsibility per unit, clear interfaces, reuse existing modules before writing new ones, follow the project's conventions.
 - Dependencies: prefer the standard library and what the project already uses. A new library must fit the use case, be actively maintained, be widely used, have a compatible licence, and have no known critical vulnerability. Compare at least two candidates and record why one won.
+- Reverse engineering (re-implementing, forking, porting, or reaching parity with another product): route by the reference's licence with the `reverse-engineering` skill before anyone opens, observes, or estimates it. Never open source-available or enterprise-licensed code (policy). The build side never reads the reference; it builds only from the released contract. Counsel means a qualified human lawyer: no agent is counsel, and a counsel gate stays closed until counsel's dated, written decision is recorded.
 - Container images are always pinned to an exact version plus its digest (`postgres:16.4-alpine3.20@sha256:<digest>`). This covers Dockerfiles, compose files, CI services, Kubernetes manifests, and test containers. Never `latest`, a bare major tag, or no tag.
 
 ## Files

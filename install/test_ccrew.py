@@ -222,6 +222,24 @@ class Doctor(Base):
         self.assertIn("older than 2.1.295", out)
 
 
+class Progress(Base):
+    def test_pass_through_runs_progress_with_options_first(self):
+        (self.proj / "plan").mkdir()
+        (self.proj / "plan" / "README.md").write_text("| ID | Name | Status |\n|---|---|---|\n| M1.T1 | a | Done |\n"
+                                                     "| M1.T2 | b | Todo |\n", encoding="utf-8")
+        code, out, _ = self.run_ccrew("progress", "--json", "--dir", str(self.proj))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["totals"]["percent"], 50)
+        code, out, _ = self.run_ccrew("progress", "M1", "--dir", str(self.proj))
+        self.assertEqual(code, 0)
+        self.assertIn("1 of 2 items done (50%)", out)
+
+    def test_exit_codes_pass_through(self):
+        self.assertEqual(self.run_ccrew("progress")[0], 3)  # no plan in the project folder
+        self.assertEqual(self.run_ccrew("progress", "--bogus")[0], 2)
+        self.assertEqual(self.run_ccrew("progress", "--help")[0], 0)
+
+
 class Sessions(Base):
     def make_session(self, sid: str):
         enc = "".join(ch if ch.isalnum() else "-" for ch in str(self.proj))

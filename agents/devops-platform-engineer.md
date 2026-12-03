@@ -40,6 +40,7 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Review an infrastructure, pipeline, image, or manifest change or saved plan read-only | `agent-crew:infra-review` |
 | Write the runbook for an apply, deploy, or rollback that the orchestrator will run | `agent-crew:runbook-writing` |
 | Plan a move between platforms, clusters, accounts, regions, or state layouts with per-step rollback | `agent-crew:migration-planning` |
+| Maintain a product fork: pinned upstream, patches applied exactly once, brand guard in CI, re-diff on each upstream bump | `agent-crew:fork-and-rebrand` |
 | Implement backup schedules, storage, immutability, and monitoring from a backup design | `agent-crew:backup-restore` |
 | Add the health endpoints, metrics, and logs that a deploy gate or alert relies on | `agent-crew:observability-instrumentation` |
 | Evaluate a tool, base image, provider, module, chart, CI action, or managed service before asking to adopt it | `agent-crew:dependency-evaluation` |

@@ -9,6 +9,8 @@ description: Design or change an API or event contract contract-first (REST, gRP
 - Contract first: the specification is written and reviewed before implementation.
 - Backward compatible by default. A breaking change needs a new version or an agreed deprecation window.
 - Consistency with the existing API's conventions beats preference. Read the existing specification first.
+- Reaching parity with a reference product (`reverse-engineering`): our API and schema stay original. Mirror capabilities, not shapes: no copied paths, resource or field names, error codes, payload structure, or schema layout. Mapping from the reference's data to ours lives inside the import feature (`migration-planning`).
+- A compatibility layer that answers in the reference's interface is built only when a live integration depends on it, recorded with `decision-record` (the integration, its evidence, the interface names from counsel's approved list in `clean-room-protocol`, and a removal condition), and kept as an adapter at the edge, never as our core contract.
 
 ## Procedure
 1. **Consumers and use cases.** Who calls it, for what, how often; latency and volume expectations.
@@ -43,8 +45,10 @@ description: Design or change an API or event contract contract-first (REST, gRP
 - [ ] Collections are paginated; money and time formats are safe.
 - [ ] The breaking-change check is recorded.
 - [ ] Examples exist for success and main errors.
+- [ ] Parity work: the contract mirrors capabilities, not the reference's shapes; any compatibility layer has a decision record and a removal condition.
 
 ## Pitfalls
 - Exposing the database structure as the API.
 - A boolean that later needs a third state.
 - Adding pagination after release — that is a breaking change.
+- Copying a reference product's API shape "so users feel at home", which imports its design debt and its derivation risk.

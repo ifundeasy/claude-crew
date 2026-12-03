@@ -33,6 +33,7 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Specify one capability area's observable behaviour from public documentation and observation | `agent-crew:behavioral-specification` |
 | Inventory the reference surface and audit our coverage, deviations, and gaps | `agent-crew:parity-matrix` |
 | Work within the clean-room roles, gate, provenance log, and contamination response | `agent-crew:clean-room-protocol` |
+| Route a reimplementation, fork, or parity effort by licence; produce the contract-phase artefacts and the separation setup | `agent-crew:reverse-engineering` |
 | Register documentation, captures, and observations with checksums | `agent-crew:source-provenance` |
 | Search and grade the reference's public documentation and changelogs | `agent-crew:desk-research` |
 | Choose probe inputs with partitions, boundaries, and state transitions | `agent-crew:test-case-design` |

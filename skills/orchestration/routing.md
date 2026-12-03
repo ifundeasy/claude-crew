@@ -70,6 +70,11 @@ Agent names are fully qualified as `agent-crew:<name>` when you delegate.
 |---|---|---|
 | agent-platform-engineer | Agents, skills, rules, hooks, plugin and configuration audits, agent evaluation, multi-CLI portability | Editing user-global settings (it prepares; the user applies) |
 
+## Multi-role efforts
+| Effort | Start with | Route |
+|---|---|---|
+| Reverse engineering: re-implement, fork, port, or reach parity with another product | Load `reverse-engineering` yourself before anyone opens, observes, or estimates the reference | legal-compliance-counsel prepares the licence route (R1 fork with `fork-and-rebrand`, R2 and R4 clean room, R3 never read by policy) and a human lawyer as counsel decides it in writing, since no agent is counsel; clean-room-parity-analyst writes the contract (`clean-room-protocol`, `behavioral-specification`, `parity-matrix`); tech-lead sizes and plans; engineers build from the released contract only, never in the same brief, worktree, or memory as the specification side, and without web access to the reference; qa-engineer verifies parity |
+
 ## Your standing duties per area
 - Supply read-only identities per scope (cloud account, log store, cluster, scanner), never write credentials.
 - Approve charged reads, scans, and paid evaluation runs with an expected count and cost.

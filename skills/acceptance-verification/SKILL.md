@@ -38,6 +38,17 @@ description: Give an independent, evidence-backed acceptance verdict on a story,
 
 Pick the rows the change touches; record skipped rows with a reason.
 
+## Parity walk
+For parity work (a story or release whose criteria come from a `parity-matrix`), the side-by-side walk is a named acceptance step, not an optional review:
+
+| Item | Rule |
+|---|---|
+| Scope | Every F2 area the change touches, and every UI area before a parity claim |
+| Walker | Independent of the implementation team; in a clean-room project, on the specification side, so reference captures never reach implementers |
+| Method | Same tasks, fixtures, viewports, themes, and pixel ratios on the reference (authorised instance) and on the target build |
+| Record | [walk-record.md](../parity-matrix/walk-record.md): findings with severity, contract row, owner, and fix; matches and approved deviations; not captured; verdict; re-walk |
+| Verdict | A walk FAIL or INCOMPLETE makes the criterion FAIL or BLOCKED; re-walk on the shipping build after fixes until PASS, or until the remaining findings become approved deviations |
+
 ## Evidence
 | Kind | Must include |
 |---|---|
@@ -54,7 +65,8 @@ Pick the rows the change touches; record skipped rows with a reason.
 4. **Read the implementer's tests.** Map which criteria they cover and confirm each asserts the criterion's outcome before reusing it as evidence.
 5. **Execute** on the target build and capture evidence as you go.
 6. **Record defects:** title, failing test or steps, expected result with its source, actual result, severity, evidence, build, environment. Root-causing belongs to the implementer (`root-cause-debugging`).
-7. **Verdicts** per criterion, the overall verdict, and residual risks.
+7. **Parity walk** for parity work: walk, record, and re-walk to a verdict (Parity walk).
+8. **Verdicts** per criterion, the overall verdict, and residual risks.
 
 ## Output
 **Overall verdict:** PASS | FAIL | INCOMPLETE — <one-line reason> · Build: <commit or build ID> · Environment: <name> · Date: <YYYY-MM-DD>
@@ -77,8 +89,10 @@ Then: assumptions, items BLOCKED or NOT TESTED, and residual risks, each with op
 - [ ] Relevant adversarial rows were run or skipped with a reason.
 - [ ] Every FAIL has a defect with reproduction and the expected result's source.
 - [ ] Evidence contains no secrets, tokens, or real personal data.
+- [ ] Parity work: every F2 area touched has a side-by-side walk with a PASS verdict on the target build, or the criterion is not PASS.
 
 ## Pitfalls
 - Re-running the implementer's tests and calling it verification, inheriting their blind spots.
 - Passing a criterion on a local build that is not the one being released.
 - Testing only the happy path and missing double submission, stale state, and another user's ID.
+- Accepting parity work from passing tests alone while the screens look and behave unlike the reference; a visible difference outside the row's fidelity class counts as a finding, the same as a failing test.

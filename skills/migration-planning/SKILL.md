@@ -19,6 +19,22 @@ description: Plan a schema, data, or system migration that stays reversible unti
 | Run alongside (strangler) | Replacing a service or resource, renaming | New runs next to old → route gradually → retire old |
 | Big bang with downtime | Small data and an accepted maintenance window | Stop writes → migrate → verify → start; rollback = restore |
 
+## Import from a reference product
+When customers move to our product from the product it reaches parity with, the import is a first-class product feature, not a one-off script, and not a shared database or a strangler topology over the reference.
+
+| Property | Rule |
+|---|---|
+| Repeatable | Re-running converges to the same result; a crash resumes from the last checkpoint; unchanged source items write nothing |
+| Dry run | Reports counts per entity, conflicts, unmapped items, and warnings; writes nothing |
+| Non-destructive | Reads the source only through its documented export or API, under the customer's own authority and the vendor's terms; never writes to the source; never overwrites target data it did not create |
+| One ID map | One map from (source system, entity, source ID) to target ID, minted once; a checksum of each item's canonical form detects change; a change after finalise is a conflict for a person, not an overwrite |
+| Original schema | Source data maps into our schema (`api-contract-design`); source data with no home goes to one generic archive store, never a typed copy of the source schema |
+| Untrusted input | Source files and exports are parsed as hostile input in an isolated, time- and memory-capped process without secrets (`secure-coding`) |
+| Final delta pass | Before cutover, re-read the source and apply what changed since the first pass; the rule for an item changed on both sides is decided per field and recorded; keep the first-pass export until the verify gate passes |
+| Verify gate | Fails on any inconsistency: counts per entity, checksums, sampled field comparison, referential integrity, and every source item either imported, archived, or listed as skipped with a reason (`data-reconciliation`) |
+
+Reading a non-public data format of the reference for the import needs a read exception (`clean-room-protocol`). Personal data in the import (processing role, data processing agreement, cross-border transfer) goes through `regulatory-mapping` and `contract-review` before the first customer import.
+
 ## Procedure
 1. **Current and target state.** Inventory every reader and writer; record volumes and rates.
 2. **Choose the pattern** and justify it; write a `decision-record` if significant.
@@ -43,8 +59,10 @@ Followed by: backfill design, verification thresholds, cutover plan, soak period
 - [ ] Backups exist and are restore-tested before destructive steps.
 - [ ] Parity thresholds define go / no-go.
 - [ ] The soak period precedes cleanup.
+- [ ] An import from a reference product is repeatable, has a dry run, one ID map, a final delta pass, and a verify gate, and never writes to the source.
 
 ## Pitfalls
 - Renaming in a single step.
 - A backfill that locks tables or saturates production.
 - Cleanup on the same day as cutover.
+- An import written as a one-off script that cannot be re-run after a crash or a late change in the source.

@@ -42,6 +42,7 @@ Load a skill with the Skill tool before doing its task. Load only what the task 
 | Check that a brief is complete, or draft briefs for follow-up work found out of scope | `agent-crew:work-brief` |
 | Read a technical plan's approach, failure modes, and rollback, or draft one for the tech lead when a task outgrows its brief | `agent-crew:technical-plan` |
 | Implement a step of a schema or data migration plan | `agent-crew:migration-planning` |
+| Rebrand fork code or write and re-diff upstream patches so each applies exactly once | `agent-crew:fork-and-rebrand` |
 | Evaluate a dependency before asking for approval to add it | `agent-crew:dependency-evaluation` |
 
 ## When invoked

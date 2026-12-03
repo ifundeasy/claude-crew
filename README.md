@@ -1,12 +1,12 @@
 # claude-crew
 
-**36 role-based agents** (senior level and above, modelled on an enterprise IT organisation), the **176 skills** they share, and a **working agreement** for Claude Code. The active session is the orchestrator: it plans, delegates to the agents, verifies their work, and asks the user only what evidence and agent discussion cannot settle, plus approvals for anything irreversible or outward-facing.
+**36 role-based agents** (senior level and above, modelled on an enterprise IT organisation), the **181 skills** they share, and a **working agreement** for Claude Code. The active session is the orchestrator: it plans, delegates to the agents, verifies their work, and asks the user only what evidence and agent discussion cannot settle, plus approvals for anything irreversible or outward-facing.
 
 | | |
 |---|---|
-| Version | 0.3.5 |
+| Version | 0.3.6 |
 | Agents | 36 in 8 categories. Opus / xhigh: 3, Opus / high: 12, Sonnet / high: 18, Sonnet / medium: 3 |
-| Skills | 178, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), `session-manager` (move or delete sessions), and `workspace-cleanup` (free disk) |
+| Skills | 181, including `operating-principles` (preloaded by every agent), `orchestration` (the main-session playbook), `session-manager` (move or delete sessions), `workspace-cleanup` (free disk), `workspace-progress` (where are we), and `reverse-engineering` (re-implement, fork, or reach parity with another product) |
 | Install | One prompt to Claude Code (`SETUP.md`) into a project or globally; or load the folder as a plugin |
 | Language | English in every file; replies in English, or in the user's language through `CLAUDE.local.md` |
 | Status | Built and verified 2026-11-29 |
@@ -41,7 +41,7 @@ Requirements: `git` 2.18 or later, Python 3.8 or later (`python3` on PATH, for t
 |---|---|---|
 | a. Global | Global, then bare minimum or full with categories | `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, and, for full, agents and skills in `~/.claude/agents/` and `~/.claude/skills/`. No local files, `.gitignore`, `.cache/`, or `trash/` |
 | b. Project, bare minimum | Project, then bare minimum | `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `CLAUDE.local.md`, `.gitignore` entries, `.cache/`, `trash/` |
-| b. Project, full | Project, then full, then categories | The bare minimum plus the agents of the chosen categories, the skills in their Skillset tables, and the skills those reference directly (for example 51 skills for `agent-platform`, 112 for `security`, 176 for all) |
+| b. Project, full | Project, then full, then categories | The bare minimum plus the agents of the chosen categories, the skills in their Skillset tables, and the skills those reference directly (for example 64 skills for `agent-platform`, 123 for `security`, 181 for all) |
 | b. Project, global already installed | Project, then bare minimum (`SETUP.md` recommends it when the global profile is full) | The project files of the bare minimum; agents and skills come from the global install. Choose full only for categories the global install lacks, or when teammates who clone the repository without a global install should get the agents |
 | Existing setup | Combine (recommended) or replace | Combine merges and keeps your values. Replace swaps the configuration and keeps agent memory, `CLAUDE.local.md`, `settings.local.json`, auto memory, and your own agents |
 | Update | Automatic by default (see Updates), or run the same prompt again; it installs the newest release | Detected from `.claude/.claude-crew.json`; `SETUP.md` shows the previous profile, categories, and agent-teams choice and offers to keep them; saved limits are reused; files you edited are kept unless you choose otherwise |
@@ -227,6 +227,44 @@ ccrew cleanup --apply --deps --unused-images --remove-volume <name>          # o
 
 Safety: the project sections refuse the filesystem root and the home folder, and skip `build` and `cache` in a folder with no git repository and no project file. Every path is reached again right before it is removed or moved, one folder at a time without following a symlink (Python 3.11+; older versions re-check the resolved path). Worktree and branch removals re-check everything first, with full `refs/heads/` names so a tag cannot stand in for a branch. Git runs without optional locks, signatures, hooks, or fsmonitor, with the repository's own filter drivers disarmed (a worktree whose drivers cannot be disarmed is kept); no git runs inside a clone in `.cache/`. A glob that could expand to `--apply` is classified as destroy. A busy tool is named by program and pid only, never its command line, and every printed name is escaped. Removal is final: only regenerable output and unclaimed scratch qualify, so nothing goes to trash. Docker is machine-wide but local by default: each local engine once, a remote one only with `--context NAME`. Exit codes: 0 ok, 2 usage or an unsafe folder, 5 an action failed (the others still ran).
 
+## Progress
+
+`progress.py` (next to the guard; also `ccrew progress`) answers "where are we?" from the project's plan files and the default branch's history. It is read-only: it writes nothing, fetches nothing, and runs git with `--no-optional-locks`. The `workspace-progress` skill drives it from a conversation ("progress?", "sudah sampai mana?") and adds the running agents and the decisions that wait on you.
+
+```
+ccrew progress [--json]                 # milestones and programs, bars, estimates, what is in flight
+ccrew progress M2                       # one node: its programs, or its open tasks when its children are tasks
+ccrew progress --plan docs/roadmap.md   # read these files instead of the usual places (repeatable)
+```
+
+Output (text; `--json` has the same data):
+
+```text
+Plan: 6 of 11 items done (54%); 1 running, 1 blocked, 2 todo, 1 unknown
+
+Item                       Progress         Status   Estimate
+-------------------------  ---------------  -------  --------------
+1 finished milestone (M1)  ██████████ 100%  done     -
+First release (M2)         █████░░░░░ 50%   running  est 2026-12-23
+  └ Storage (M2.P1)        ██████░░░░ 66%   running  est 2026-12-14
+  └ Reports (M2.P2)        ░░░░░░░░░░ 0%    todo     est 2026-12-23
+Scale (M3)                 ░░░░░░░░░░ 0%    todo     est 2026-12-28
+```
+
+Below the table it lists what runs and what is blocked, what is in flight, the plan out of date, unknown statuses, and the estimate basis.
+
+| Part | How it works |
+|---|---|
+| Plan files | Markdown under `plan/`, `plans/`, `.plan/`, `docs/plan/`, `docs/plans/` (two levels), plus `ROADMAP.md` and `PLAN.md` at the root. Nothing outside the project folder is read: symlinks are not followed and a symlinked parent is skipped, `--plan` included. Without `--dir` it uses the top of the git repository you are in. Table outer pipes are optional |
+| Work items | Rows of tables with a `Status` column whose first cell is an ID: letter-prefixed numbers joined by dots (`M1`, `M1.P2`, `M1.P2.E3.T4`). The ID prefix is the hierarchy; a missing parent row is made from its children. Optional columns: Owner, Estimate, Due or Target, Done (a date) |
+| Statuses | Case-insensitive prefixes, English and Indonesian: done (selesai, a lone ✅), running (in progress, wip, berjalan, proses), review (ready for review), blocked (waiting, menunggu, a lone ⛔), deferred (on hold, ditunda), todo (planned, belum); superseded, abandoned, cancelled, dropped rows are not counted; anything else is listed as unknown |
+| Roll-up | Progress of a node = done leaves / counted leaves under it. A row with no child rows is a leaf |
+| Git cross-check | A commit subject on the default branch that cites a task ID (exact upper-case token, or a range such as `M1.P2.E3.T4-T6`) marks it landed. Commits mark tasks, not milestones: only IDs at depth 2 or deeper can land, so "draft the M3 plan" does not finish M3; a `Revert "..."` subject undoes the next older citation of that task (a revert of a revert cites it again), and a commit dated outside 1970-9999 still lands its task, without a date. A task landed but not done in the plan counts as done and is listed as "plan out of date". Other branches never count |
+| Pace and estimate | Items landed per working day over the last 14 days (dated by the Done column, else the first citing commit). Work is taken to go in plan order, so estimates accumulate: a row finishes when the open items of everything before it plus its own are done at the pace (a milestone ends with its last open program; finished rows have none), in working days from today, labelled as an estimate with its basis; none when fewer than 3 items landed; blocked and deferred items stay in the queue |
+| In flight | Commits not pushed on the default branch, linked worktrees (paths relative; those outside `.cache/<YYYYMMDD>_worktrees/` flagged), local branches not merged into the default branch |
+
+Exit codes: 0 ok, 2 usage (or an unknown ID), 3 no plan found (the expected layout is printed). The guard classifies every form as read.
+
 ## Permission modes
 crew-guard is a PreToolUse hook that the installer registers. It decides every tool call from one mode. You pick the mode at install time and can switch it at any time with `ccrew`. strict and ask only ever block or ask; they never approve anything. Whatever they don't block follows Claude Code's own rules (your default mode and prompts), so a command the guard misreads is never auto-approved. Only yolo approves. In strict, nothing that might be dangerous runs without your decision: what the guard recognises as dangerous is blocked, and what it cannot classify is asked about whenever Claude Code itself would not ask.
 
@@ -338,6 +376,18 @@ The working agreement ([`templates/CLAUDE.md`](templates/CLAUDE.md)) binds the o
 | Handoff and report | Goal, scope, inputs, acceptance, constraints before starting; report as Result, Details, Evidence, Open items, Files |
 | Memory | Store only what the code, documents, and history do not show; no secrets or personal data |
 
+## Reverse engineering
+Re-implementing, forking, porting, or reaching parity with another product starts with the `reverse-engineering` skill, before anyone opens, observes, or estimates the reference. It is compliance process, not legal advice. Counsel, a qualified human lawyer for the jurisdictions in scope, decides the route and the release in writing; no agent, including `legal-compliance-counsel`, is counsel.
+
+| Route | Reference | Method |
+|---|---|---|
+| R1 | Permissive base | Fork with LICENSE and NOTICE kept, enterprise parts removed and unreachable in history, rebranded with a brand guard (`fork-and-rebrand`) |
+| R2 | Copyleft base (weak copyleft by default too) | Contract-first clean room: a specification side writes the contract, a separate build side never sees the reference (`clean-room-protocol`) |
+| R3 | Source-available or enterprise-licensed parts | Never read (policy; only licence files are read, to classify); the features are re-derived from public material or deferred |
+| R4 | Closed SaaS | Public documentation and observation on our own account within the vendor's terms and acceptable-use policy, after counsel clears them |
+
+Routes are set per component and version. Then a contract phase per area (surface inventory, feature contracts, our own backend and design contracts, parity rows, our own copy), gates before code for big features, bottom-up sizing against a measured anchor, commercial-readiness rows when the result is sold, mechanical separation (agents count as people; a read-guard hook and no web access on the build side; an attestation per change), a residual-risk statement that names same-model exposure and patents (a clean room does not reduce patent risk), and a numeric definition of done for the parity floor. The working agreement carries the rules that must always hold.
+
 ## Design decisions
 | Decision | Choice | Reason |
 |---|---|---|
@@ -349,7 +399,7 @@ The working agreement ([`templates/CLAUDE.md`](templates/CLAUDE.md)) binds the o
 | Effort tiers | Opus / xhigh for long-horizon roles (incident response, threat hunting, penetration testing); Opus / high for other judgment and security roles; Sonnet / high for engineering and analysis; Sonnet / medium for research and writing; `max` only per invocation | Per Anthropic guidance, `xhigh` suits long-running agentic work (over 30 minutes) and `max` is for frontier problems with small gains at high cost |
 | Preloading | Only `operating-principles` | Preloaded skills are injected in full at every spawn; others load on demand |
 | Skill names in agent tables | Fully qualified (`agent-crew:<name>`); the installer strips the prefix | Bare names collide with built-in and other plugins' skills (found with `code-review`, so the skill is named `code-change-review`) |
-| Skill design | Standalone skills shared across agents | One competency, one skill; 457 agent-to-skill links reuse them |
+| Skill design | Standalone skills shared across agents | One competency, one skill; 466 agent-to-skill links reuse them |
 | Tools | Least privilege per role (table below) | Reviewers cannot write; analysts have no shell; only implementers change code |
 | Git | Agents commit locally only when told; never push, open pull requests, or publish | Outward-facing actions belong to the orchestrator after approval |
 | Browsers | Agents never drive the user's real browser through browser MCP tools; headless test runners (Playwright, Lighthouse) are allowed within the machine limits | Browser MCP tools act in the user's own browser session |
@@ -373,7 +423,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `engineering-manager` | opus / high | Single-team sequencing, capacity, risks, tech debt, metrics, status, hiring, performance evidence, handovers, retrospectives | Code, systems, product scope | yes | yes | no | 14 |
-| 2 | `tech-lead` | opus / high | Technical plans, implementation briefs, API contracts, code and design review, spikes, dependency choices, migrations | Writing production code, delivery dates | yes | yes | yes | 13 |
+| 2 | `tech-lead` | opus / high | Technical plans, implementation briefs, API contracts, code and design review, spikes, dependency choices, migrations | Writing production code, delivery dates | yes | yes | yes | 15 |
 | 3 | `solution-architect` | opus / high | Cross-system design, architecture fit, NFRs, integration, sizing, cost models, build vs buy | Implementation, security verdicts | yes | yes | yes | 14 |
 | 4 | `delivery-program-manager` | sonnet / high | Multi-team cadence, RAID log, cross-team dependencies, iteration planning, steering packs, change control | Scope, technical approach, people decisions | no | yes | no | 14 |
 
@@ -381,7 +431,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 
 | # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
 |---|---|---|---|---|---|---|---|---|
-| 5 | `product-manager` | opus / high | Problem framing, PRDs, acceptance criteria, discovery, prioritisation, roadmap, story maps, product metrics, release notes, parity scope | Implementation, delivery dates | no | yes | yes | 15 |
+| 5 | `product-manager` | opus / high | Problem framing, PRDs, acceptance criteria, discovery, prioritisation, roadmap, story maps, product metrics, release notes, parity scope | Implementation, delivery dates | no | yes | yes | 16 |
 | 6 | `product-designer` | opus / high | Flows, information architecture, screen specifications, interaction states, design system, accessibility, UX copy, usability evaluation | Production code | no | yes | yes | 12 |
 
 ### Business, data, and knowledge (6)
@@ -399,17 +449,17 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 
 | # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
 |---|---|---|---|---|---|---|---|---|
-| 13 | `backend-engineer` | sonnet / high | Server-side implementation, tests, debugging, refactoring, instrumentation, profiling | Schema ownership, deploys | yes | yes | yes | 13 |
+| 13 | `backend-engineer` | sonnet / high | Server-side implementation, tests, debugging, refactoring, instrumentation, profiling | Schema ownership, deploys | yes | yes | yes | 14 |
 | 14 | `frontend-engineer` | sonnet / high | Components and pages from design specifications, web performance, end-to-end tests | Design decisions | yes | yes | yes | 15 |
 | 15 | `database-engineer` | sonnet / high | Schema, migrations, queries, indexes, row-level security, retention mechanics, backup design | Running DDL on shared databases, application logic | yes | yes | yes | 11 |
-| 16 | `qa-engineer` | sonnet / high | Test strategy and design, regression selection, flaky tests, acceptance verdicts, load tests (approved environments only) | Production code | yes | yes | yes | 13 |
+| 16 | `qa-engineer` | sonnet / high | Test strategy and design, regression selection, flaky tests, acceptance verdicts, load tests (approved environments only) | Production code | yes | yes | yes | 14 |
 | 17 | `ai-llm-engineer` | opus / high | Prompts, evaluations, RAG, model selection and routing, LLM security, LLM tracing | Rolling out model changes (you own rollout) | yes | yes | yes | 21 |
 
 ### Infrastructure and operations (5)
 
 | # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
 |---|---|---|---|---|---|---|---|---|
-| 18 | `devops-platform-engineer` | sonnet / high | Pipelines, images, Kubernetes manifests, infrastructure-as-code with saved plans, deployment strategy, secret wiring, infra review | Applying or deploying (you do, after approval) | yes | yes | yes | 14 |
+| 18 | `devops-platform-engineer` | sonnet / high | Pipelines, images, Kubernetes manifests, infrastructure-as-code with saved plans, deployment strategy, secret wiring, infra review | Applying or deploying (you do, after approval) | yes | yes | yes | 15 |
 | 19 | `cloud-infrastructure-engineer` | sonnet / high | Read-only cloud inventory, idle resources, usage optimisation proposals (commitment strategy goes to finops-analyst), dependency maps. One per provider or account | Any change to cloud resources | yes | yes | yes | 7 |
 | 20 | `systems-engineer` | sonnet / high | Host diagnostics, hardware vs software, host performance, log timelines, host change procedures | Running privileged commands (you run the approved batch) | yes | yes | yes | 10 |
 | 21 | `site-reliability-engineer` | sonnet / high | SLOs, alerting design, resilience tests and game days (authorised only), toil reduction | Production alert or capacity changes without approval | yes | yes | yes | 23 |
@@ -434,9 +484,9 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | # | Agent | Model / effort | Send it | Not for | Shell | Writes | Web | Skills |
 |---|---|---|---|---|---|---|---|---|
 | 32 | `quality-compliance-reviewer` | sonnet / high | Independent gate before anything is published: naming, versions, number ties, sources, sensitive data | Fixing what it finds | no | no | no | 7 |
-| 33 | `legal-compliance-counsel` | opus / high | Licences, clean-room protocol, regulatory mapping, contract review (compliance analysis, not legal advice) | Signing, accepting terms | no | yes | yes | 8 |
+| 33 | `legal-compliance-counsel` | opus / high | Licences, clean-room protocol, regulatory mapping, contract review (compliance analysis, not legal advice) | Signing, accepting terms | no | yes | yes | 10 |
 | 34 | `grc-analyst` | opus / high | Control mapping and evidence, questionnaires, vendor risk, access reviews, policies, DPIAs | Submitting attestations, changing access | no | yes | yes | 12 |
-| 35 | `clean-room-parity-analyst` | sonnet / high | Behavioural specifications and parity matrices of a reference product, in a separate specification workspace | Seeing reference source or our implementation code | no | yes | yes | 8 |
+| 35 | `clean-room-parity-analyst` | sonnet / high | Behavioural specifications and parity matrices of a reference product, in a separate specification workspace | Seeing reference source or our implementation code | no | yes | yes | 9 |
 
 ### Agent platform (1)
 
@@ -513,6 +563,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | `flaky-test-triage` | 1 | Detect, classify, contain, and fix flaky tests |
 | `forecasting` | 2 | Forecast cost or usage for the rest of a period from actuals |
 | `forensic-evidence-handling` | 2 | Preserve digital evidence so it stays authentic, complete, and usable in legal or disciplinary proceedings |
+| `fork-and-rebrand` | 4 | Fork a permissively licensed product under a compliance process counsel approves: notices kept, enterprise parts unreachable, fork record, brand guard, trademark check, reapplicable patches |
 | `gap-analysis` | 2 | Compare current and target state per capability across people, process, technology, data, and governance |
 | `hiring-loop` | 2 | Design and run a structured hiring loop for a role |
 | `host-diagnostics` | 1 | Diagnose a misbehaving host from live, read-only evidence |
@@ -580,6 +631,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | `resilience-testing` | 1 | Plan, run, and report resilience experiments and game days |
 | `resource-dependency-mapping` | 4 | Map cloud resources to the services and owners that use them from read-only configuration and existing… |
 | `retrospective` | 6 | Facilitate a blameless retrospective for a sprint, milestone, project, or incident follow-up |
+| `reverse-engineering` | main session, 5 | Plan and run a re-implementation, fork, port, or parity effort under a compliance process counsel approves: licence route, contract before code, separation guards, sizing, verification |
 | `risk-assessment` | 17 | Identify, score, and treat risks (delivery, technical, security, operational, financial, people,… |
 | `roadmap-planning` | 2 | Build and maintain an outcome-based product or programme roadmap |
 | `root-cause-debugging` | 5 | Find and fix the root cause of a bug, failing test, crash, hang, or wrong output |
@@ -627,6 +679,7 @@ Agents are grouped by category. "Send it" and "Not for" come from the routing ta
 | `web-performance` | 1 | Measure and improve the user-perceived performance of a web front end |
 | `work-brief` | 2 | Write a self-contained implementation brief (handoff contract) for one unit of work |
 | `workspace-cleanup` | 0 | Free disk: build output, language caches, stale `.cache/` scratch, merged worktrees and branches, unused Docker objects (installed with every full profile) |
+| `workspace-progress` | 0 | Answer "progress?" in one screen: milestones and programs with bars and labelled estimates, what runs, what is blocked, decisions waiting on the user (installed with every full profile) |
 
 ## Repository layout
 ```text
@@ -643,12 +696,13 @@ claude-crew/
 ├── install/test_agent_watch.py  agent watchdog tests (fake config folder)
 ├── install/test_cleanup.py      cleanup tests (temporary git repositories, fake docker)
 ├── install/test_cleanup_qa.py   independent QA tests for cleanup: boundaries, odd names, repository shapes
+├── install/test_progress.py     progress tests (temporary git repositories, fixed clock)
 ├── install/categories.json      8 categories and their agents
 ├── templates/                   CLAUDE.md, CLAUDE.local.md, project-context.md, global-personal.md, settings, .gitignore entries
 ├── .gitattributes               LF line endings for text; binary rules
 ├── .claude-plugin/plugin.json   plugin manifest
 ├── agents/                      36 agent definitions
-├── skills/                      176 skill folders: SKILL.md plus optional templates
+├── skills/                      181 skill folders: SKILL.md plus optional templates
 ├── scripts/check-catalog.py     catalog consistency checks
 ├── scripts/release.py           writes SHA256SUMS
 ├── SHA256SUMS                   checksums of every file the installer reads
@@ -676,7 +730,7 @@ claude-crew/
 |---|---|---|
 | Catalog consistency | `python3 scripts/check-catalog.py` | Every table skill exists; names match folders; required sections and standard lines present; links resolve; no orphan skills; no collision-prone references; skill descriptions of 250 characters or fewer; every `agent-crew:` reference names an existing agent or skill; every agent has a routing row; README agent and skill counts match; no fields plugins ignore. Exits 1 on any issue |
 | Plugin validation | `claude plugin validate .` | Manifest and components load |
-| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 635 tests: installer (199: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed blocks, line endings and BOM, machine limits, guard, update, and watchdog hooks, SETUP.md rules), guard (145, including every bypass from the appsec reviews), ccrew (22), updater (63, local bare repository), session mover (91), agent watchdog (37), cleanup (61 plus 17 independent QA tests: temporary repositories and a fake Docker engine, one negative test per review finding) |
+| Installer tests | `python3 -m unittest discover -s install -p 'test_*.py'` | 755 tests: installer (199: fresh, combine, replace, update, restore safety, rollback, lock, symlinks, managed blocks, line endings and BOM, machine limits, guard, update, and watchdog hooks, SETUP.md rules), guard (146, including every bypass from the appsec reviews), ccrew (24), updater (63, local bare repository), session mover (91), agent watchdog (37), cleanup (61 plus 17 independent QA tests: temporary repositories and a fake Docker engine, one negative test per review finding), progress (117: status words, ID patterns, roll-up, commit tokens and ranges, pace, cumulative estimates and working-day maths, discovery, control characters, read-only proof, temporary repositories and a fixed clock) |
 | Guard end to end | `python3 install/e2e_guard.py` | 14 checks on real Claude Code (claude -p, haiku): each mode with read, destroy, and secret calls; default strict; the model cannot loosen the mode; a broken guard blocks every call; a mode switch reaches a running session |
 | Checksums | `python3 scripts/release.py --check` | `SHA256SUMS` matches the files |
 | Runtime probe | `claude -p --plugin-dir . --model haiku -- "Delegate to agent-crew:<agent> …"` asking for the model used, skills visible, and instruction conflicts | The alias resolves to the newest model, every table skill is visible, no conflicting instructions |
@@ -684,7 +738,7 @@ claude-crew/
 At build time all 36 agents were probed: every one resolved to the expected model and saw every skill in its table; the instruction conflicts the probes found were fixed.
 
 ## Known limitations
-- crew-guard trusts claude-crew's own tools (`ccrew`, `sessions.py`, `update.py`, `agent_watch.py`, `cleanup.py`) only in their real place: a bare `ccrew` or the file PATH runs for it, and scripts inside `<config>/claude-crew/`, `<project>/.claude/claude-crew/`, or the guard's own folder. A same-named file anywhere else is classified like any other program, and after a `cd` in the same command a relative path is never trusted.
+- crew-guard trusts claude-crew's own tools (`ccrew`, `sessions.py`, `update.py`, `agent_watch.py`, `cleanup.py`, `progress.py`) only in their real place: a bare `ccrew` or the file PATH runs for it, and scripts inside `<config>/claude-crew/`, `<project>/.claude/claude-crew/`, or the guard's own folder. A same-named file anywhere else is classified like any other program, and after a `cd` in the same command a relative path is never trusted.
 - crew-guard reads the command text Claude writes, and shell text can be written in endless ways. It was hardened through three independent bypass reviews, but no text classifier is complete. That is why strict never approves anything and asks about whatever it cannot classify. The guard can't see what a script or interpreter does: `python3 deploy.py`, SQL in a file, or a program that calls `kubectl` itself. In strict those are asked about, and in ask they get Claude Code's normal prompts. Secret detection covers file readers, the Read tool, and MCP path inputs, not every program that can print a file.
 - Facts were verified on 2026-11-28; standards move (for example MITRE ATT&CK v20.1, OWASP Top 10:2025, OWASP Top 10 for LLM Applications 2026, CVSS v4.0, WCAG 2.2, ISO/IEC 27001:2022, NIST SP 800-61 Rev. 3). Re-verify before relying on a version-specific detail.
 - iso.org, EUR-Lex, eCFR, and some national legislation portals block automated reading; citations from them come from secondary sources and are labelled as such.
@@ -693,7 +747,7 @@ At build time all 36 agents were probed: every one resolved to the expected mode
 - `legal-compliance-counsel` and `grc-analyst` produce compliance analysis, not legal advice.
 - `SHA256SUMS` catches a corrupted or partial download, not a malicious one: it travels in the same repository. Pin the install URL to a tag or commit you trust.
 - Global installs get no `CLAUDE.local.md` or `settings.local.json` (Claude Code reads those only in projects). To get replies in another language, add the rule to `## Personal rules` in `~/.claude/CLAUDE.md`, outside the markers.
-- With both a global and a project install, the working agreement loads twice: the project `CLAUDE.md` repeats the global block (about 8.6 KB, an estimated 2.1k tokens per session). The copies match, so nothing conflicts, and the project copy keeps the agreement in the repository for teammates without a global install.
+- With both a global and a project install, the working agreement loads twice: the project `CLAUDE.md` repeats the global block (about 10.3 KB, an estimated 2.6k tokens per session). The copies match, so nothing conflicts, and the project copy keeps the agreement in the repository for teammates without a global install.
 - Installed agents use bare names (`backend-engineer`, `tech-lead`), which other repositories may also use. Claude Code does not watch the `.claude/agents/` of folders added with `/add-dir`; after a global install or update in a running session, those agents can drop out until the session restarts, and the ones that share a name with a global agent then resolve to the global version (observed 2026-11-28). Restart running sessions after an install, start Claude from the root of a repository that has its own agents, or use the plugin, whose names are scoped.
 - Agent teams are experimental in Claude Code; with `--agent-teams`, every subagent Claude names starts as a teammate.
 
@@ -704,6 +758,7 @@ MIT. See [LICENSE](LICENSE).
 | Version | Date | Change |
 |---|---|---|
 | 0.1.0 | 2026-11-28 | Initial catalog: 35 agents, 175 skills, orchestration playbook |
+| 0.3.6 | 2026-12-03 | Reverse engineering: `reverse-engineering` routes every component and version by its licence before anyone looks (R1 permissive → fork, R2 copyleft → contract-first clean room, R3 source-available or enterprise → never read, R4 closed SaaS → public docs and observation within the terms), then a contract phase, a source ladder, gates before code, bottom-up sizing with calibration at matching granularity, commercial-readiness rows, mechanical separation, and verification; counsel means a qualified human lawyer, never an agent; patents and same-model exposure are named residual risks. `fork-and-rebrand` keeps notices, proves enterprise parts unreachable in history, keeps a fork record, guards the old brand, checks trademarks, and applies patches exactly once. `clean-room-protocol` gains a layered read guard (separate host and managed sandbox first, a logging PreToolUse hook second, reviewed against 119 adversarial cases); `behavioral-specification`, `parity-matrix` (fidelity classes F0–F2, verified vs implemented, deltas, walk record), `license-compliance`, `screen-specification`, `acceptance-verification`, `api-contract-design`, and `migration-planning` extended to match; wired into 7 agents, the routing table, and the working agreement. `ccrew progress` and the `workspace-progress` skill: a read-only roll-up of the project plan (Markdown tables with hierarchical IDs such as `M1.P2.E3.T4`) into milestones and programs with progress bars, cross-checked against commit subjects on the default branch (commits mark tasks, not milestones; reverts un-land), cumulative estimates in plan order with their basis, and what is in flight; the guard classifies every form as read |
 | 0.3.5 | 2026-12-01 | `ccrew cleanup` and the `workspace-cleanup` skill: a dry-run-first sweep of build output (Go, Python, JavaScript), language caches (Go, golangci-lint, uv, pip, pnpm), `.cache/` scratch (stale entries removed, entries a project file names or `.cache/KEEP` lists kept, the rest moved into `<YYYYMMDD>_<topic>/`), merged worktrees and local branches, and unused Docker images, anonymous volumes, compose networks, and build cache; named volumes are only listed. The guard classifies the dry run as read and `--apply` as destroy. The working agreement places git worktrees in `.cache/<YYYYMMDD>_worktrees/<name>/` |
 | 0.3.4 | 2026-12-01 | Security fixes from the v0.3.3 review: the guard trusts its own tools only in the real runtime folder (a planted `agent_watch.py`, `sessions.py`, `update.py`, or `ccrew` elsewhere was read-class, CWE-427) and reads interpreter flags such as `python3 -I`; the watchdog state cannot be redirected through symlinks (CWE-59), report fields are cleaned and quoted (no forged lines), one watcher per session is enforced with `flock`, polling is not looping, agents without a meta file and very long transcript lines are handled |
 | 0.3.3 | 2026-12-01 | Agent watchdog: `agent_watch.py` flags background agents that are stalled (no output for 15 minutes), erroring, or looping; a PostToolUse hook on the Agent tool makes the orchestrator start it; the working agreement and the `orchestration` skill (Watchdog) say how to diagnose and mitigate |

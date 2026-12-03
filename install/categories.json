@@ -97,6 +97,7 @@
     "operating-principles",
     "orchestration",
     "session-manager",
-    "workspace-cleanup"
+    "workspace-cleanup",
+    "workspace-progress"
   ]
 }
