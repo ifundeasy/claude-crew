@@ -1,13 +1,14 @@
 ---
-name: workspace-progress
+name: ccrew-progress
 description: Answer "progress?" or "where are we?" in one screen from the plan files, git, and running agents: summary, table of milestones and programs with bars and labelled estimates, what runs, what is blocked, decisions waiting on the user.
 ---
 
-# Workspace progress
+# ccrew progress
 
 `ccrew progress` (or `python3 <runtime>/progress.py`) reads the plan files and the default branch's history and prints a roll-up. It never writes, fetches, or changes anything, and crew-guard treats it as read in every mode. `<runtime>` is `.claude/claude-crew/` in a project install, `<config>/claude-crew/` in a global one (`<config>` is `$CLAUDE_CONFIG_DIR` or `~/.claude`). Run it from the project root, or pass `--dir`.
 
 ## Rules
+- No runtime (neither `ccrew` on PATH nor `<runtime>/progress.py`; a plugin-only load has none): say so and point to the Install section of the claude-crew `README.md` (one prompt that runs `SETUP.md`). Do not emulate the tool by hand.
 - Gather first, never guess. Every figure in the answer comes from the tool, the watchdog, or a plan file you read in this turn. If a source is missing, say which one.
 - Every estimate is labelled as an estimate and carries its basis (the tool prints it). Where the date depends on a user action (a sign-off, a purchase, access), write "depends on you" instead of a date.
 - A running agent is a fact, not a forecast: say it runs, name what it works on, and never predict its result or finish time.

@@ -34,9 +34,9 @@ def _load_guard():
 
 guard = _load_guard()
 
-READ, UNKNOWN, CHANGE, DESTROY, SECRET = "read", "unknown", "change", "destroy", "secret"
-R, U, C, D, S = READ, UNKNOWN, CHANGE, DESTROY, SECRET
-SEVERITY = (READ, UNKNOWN, CHANGE, DESTROY, SECRET)  # ascending: secret is the most severe
+READ, UNKNOWN, CHANGE, DESTROY, SECRET, LOCKED = "read", "unknown", "change", "destroy", "secret", "locked"
+R, U, C, D, S, L = READ, UNKNOWN, CHANGE, DESTROY, SECRET, LOCKED
+SEVERITY = (READ, UNKNOWN, CHANGE, DESTROY, SECRET, LOCKED)  # ascending: locked is the most severe
 MODES = ("strict", "ask", "yolo")
 
 # mode -> class -> decision (None = no decision), straight from the spec table.
@@ -547,6 +547,17 @@ class ClassifyBashCatalogTests(GuardTestCase):
             ('python3 agent_watch.py status && rm -rf /srv/x', D),
         ])
 
+    def test_agent_watch_reap_is_read_as_a_dry_run_and_change_with_apply(self):
+        base = 'python3 ~/.claude/claude-crew/agent_watch.py'
+        self.check_bash([
+            (f'{base} reap', R), (f'{base} reap 4242', R), (f'{base} reap --session abc --stall-min 5', R),
+            (f'{base} reap --apply', C), (f'{base} reap 4242 --apply', C), (f'{base} reap --apply --kill-after-s 1', C),
+            (f'{base} reap --app', C), (f'{base} reap --a', C),   # argparse accepts an abbreviation of --apply
+            (f'{base} subagent-stop', R), (f'{base} ack shell-4242', R),
+            ('python3 /tmp/x/agent_watch.py reap --apply', U),  # not in a runtime folder
+            (f'{base} reap --apply && rm -rf /srv/x', D),
+        ])
+
     def test_cleanup_dry_run_is_read_and_apply_is_destroy(self):
         self.check_bash([
             ('ccrew cleanup', R), ('ccrew cleanup --only docker,cache --json', R), ('ccrew cleanup --help', R),
@@ -574,6 +585,77 @@ class ClassifyBashCatalogTests(GuardTestCase):
             ('python3 -I ~/.claude/claude-crew/progress.py M1 --dir x', R),
             ('python3 /tmp/x/progress.py --json', U),  # not in a runtime folder
             ('ccrew progress && rm -rf /srv/x', D),
+        ])
+
+    def test_decide_reads_are_read_and_approve_is_locked(self):
+        self.check_bash([
+            ('ccrew decide', R), ('ccrew decide status', R), ('ccrew decide status --json', R), ('ccrew decide --json', R),
+            ('ccrew decide --help', R), ('ccrew decide -h', R), ('ccrew decide hook', R), ('ccrew decide ask-gate', R),
+            ('python3 ~/.claude/claude-crew/decide.py ask-gate', R), ('python3 -I ~/.claude/claude-crew/decide.py ask-gate', R),
+            ('python3 /tmp/x/decide.py ask-gate', U), ('ccrew decide ask-gate approve', R),  # a second word is not a verb
+            ('ccrew decide ask_gate', L), ('ccrew decide ASK-GATE', L), ('ccrew decide askgate', L),
+            ('ccrew decide auto --local', S), ('ccrew decide auto --global', S), ('ccrew decide ask --local', R),
+            ('ccrew decide ask --global', R), ('ccrew decide revoke 1 --local', R), ('ccrew decide revoke all --global', R),
+            ('ccrew decide approve "x" --global', L), ('ccrew decide approve "x" --local', L),
+            ('ccrew decide approve --global -- "x"', L), ('ccrew decide approve', L), ('ccrew decide approve --help', L),
+            ('ccrew decide --global approve "x"', L),  # decide.py rejects it, but the word is still there
+            ('python3 ~/.claude/claude-crew/decide.py status', R), ('python3 -I ~/.claude/claude-crew/decide.py hook', R),
+            ('python3 ~/.claude/claude-crew/decide.py', R), ('python3 ~/.claude/claude-crew/decide.py auto --global', S),
+            ('python3 /tmp/x/decide.py auto --global', S), ('/opt/other/ccrew decide auto --local', S),
+            ('ccrew decide auto', S), ('env ccrew decide auto --global', S), ('echo auto | xargs ccrew decide', L),
+            ('ccrew decide AUTO --global', L),
+            ('python3 ~/.claude/claude-crew/decide.py revoke 2 --local', R),
+            ('python3 ~/.claude/claude-crew/decide.py approve "x" --global', L),
+            ('python3 -I ~/.claude/claude-crew/decide.py approve "x" --local', L),
+            ('python3 /tmp/x/decide.py status', U),    # not in a runtime folder: arbitrary code
+            ('python3 /tmp/x/decide.py approve "x" --global', L),
+            ('./ccrew decide approve "x" --global', L), ('/opt/other/ccrew decide approve "x" --global', L),
+            ('ccrew decide status && rm -rf /srv/x', D), ('ccrew decide hook | cat', R),
+        ])
+
+    def test_decide_approve_cannot_hide_behind_expansion_glob_xargs_or_wrappers(self):
+        self.check_bash([
+            ('ccrew decide appr* "x" --global', L), ('ccrew decide [a]pprove "x" --global', L),
+            ('ccrew decide ?pprove "x" --global', L), ('ccrew decide * "x" --global', L),
+            ('ccrew decide $V "x" --global', L), ('ccrew decide "$V" "x" --global', L), ('ccrew decide $(echo approve) x', L),
+            ('ccrew $V approve "x" --global', L), ('ccrew dec* approve "x" --global', L), ('ccrew "$@"', L),
+            ('echo approve | xargs ccrew decide', L), ('echo decide | xargs ccrew', L),
+            ('echo approve | xargs python3 ~/.claude/claude-crew/decide.py', L),
+            ('python3 ~/.claude/claude-crew/decide.py appr* x', L), ('python3 ~/.claude/claude-crew/decide.py $V x', L),
+            ('ccrew decide bogus', L), ('ccrew decide APPROVE "x" --global', L), ('ccrew decide Approve "x" --global', L),
+            ('ccrew decide stat', L), ('ccrew decide status approve', R),  # a second word is not a verb
+            ('V=decide; ccrew $V approve "x" --global', L),
+            ('env ccrew decide approve "x" --global', L), ('sudo ccrew decide approve "x" --global', L),
+            ('sh -c \'ccrew decide approve "x" --global\'', L), ('timeout 5 ccrew decide approve "x" --global', L),
+            ('ls && ccrew decide approve "x" --global', L), ('echo $(ccrew decide approve "x" --global)', L),
+            ('command ccrew decide approve "x" --global', L), ('/usr/bin/env ccrew decide approve "x"', L),
+            ('nice -n 5 ccrew decide approve "x"', L), ('exec ccrew decide approve "x"', L),
+            ('eval \'ccrew decide approve x\'', L), ('bash -lc "ccrew decide approve x"', L),
+            ('find . -exec ccrew decide approve x \\;', L), ('echo x | xargs -I{} ccrew decide approve {}', L),
+            ('(ccrew decide approve x)', L), ('{ ccrew decide approve x; }', L), ('ccrew decide approve x &', L),
+            ('if true; then ccrew decide approve x; fi', L), ('ssh host ccrew decide approve x', L),
+            ('$P decide approve "x"', L), ('$(which ccrew) decide approve "x"', L),
+            ('python3 ~/.claude/claude-crew/decide.py approve x --global', L),
+            ('env python3 -I ~/.claude/claude-crew/decide.py approve x --global', L),
+            ('sudo -u other python3 ~/.claude/claude-crew/decide.py approve x', L),
+        ])
+
+    def test_decide_cannot_be_reached_through_a_module_or_inline_code(self):
+        self.check_bash([
+            ('python3 -m decide approve x --global', L), ('python3 -m decide status', L), ('python3 -I -m decide approve x', L),
+            ('cd ~/.claude/claude-crew && python3 -m decide approve x --global', L),
+            ('PYTHONPATH=~/.claude/claude-crew python3 -m decide approve x --global', L),
+            ('python3 -c "import decide; decide.main([\'approve\', \'x\', \'--global\'])"', L),
+            ('python3 -c "from decide import main; main()"', L), ('python3 -c "__import__(\'decide\')"', L),
+            ('python3 -c "import runpy; runpy.run_module(\'decide\')"', L), ("python3 -c 'import decide'", L),
+            ('python3 - <<EOF\nimport decide\ndecide.main(["approve","x"])\nEOF', L),
+            ('python -m decide approve x', L), ('python3 -mdecide approve x', L), ('python3.12 -m decide approve x', L), ('python3.x -m decide approve x', L),
+            ('node -e "require(\'decide\')"', L), ('perl -Mdecide -e 1', L), ('ruby -e "require \'decide\'"', L),
+            # not decide: unchanged
+            ('python3 -m unittest test_decide', U), ('python3 -m pytest tests/test_decide.py', U), ('python3 -c "print(1)"', U),
+            ('python3 -m http.server', U), ('python3 script.py decide', U),  # the bare word decide is ordinary prose
+            ('python3 -c "decided = 1"', U),
+            ('python3 -c "my_decide = 1"', U), ('python3 -c "decide2 = 1"', U),
         ])
 
     def test_kubectl(self):
@@ -1142,15 +1224,18 @@ GUARD_FILES = [
     "/home/u/.claude/claude-crew/permissions.json", "/home/u/.claude/claude-crew/ccrew.py", "/cfg/claude-crew/mode.json",
     "/cfg/claude-crew/crew_guard.py", "/cfg/claude-crew/permissions.json", "/cfg/claude-crew/ccrew.py",
     "/a/b/c/d/.claude/claude-crew.local.json", "/home/u/.claude/claude-crew/agent_watch.py",
-    "/cfg/claude-crew/agent_watch.py",
+    "/cfg/claude-crew/agent_watch.py", "/home/u/.claude/claude-crew/decide.py", "/cfg/claude-crew/decide.py",
 ]
+LOCKED_FILES = ["/home/u/.claude/claude-crew/decide.json", "/cfg/claude-crew/decide.json", "/p/.claude/claude-crew/decide.json",
+                "/a/b/claude-crew/decide.json"]
 SETTINGS_FILES = ["/p/.claude/settings.json", "/p/.claude/settings.local.json", "/home/u/.claude/settings.json",
                   "/home/u/.claude/settings.local.json", "/a/b/.claude/settings.json"]
 NOT_PROTECTED_FILES = [
     "/p/.claude/other.json", "/p/settings.json", "/p/claude-crew/readme.md", "/p/.claude/claude-crew.local.json.bak",
     "/p/docs/claude-crew/mode.json.md", "/p/.claude/settings.json.bak", "/p/.claude/agents/x.md", "/p/src/mode.json",
     "/p/crew_guard.py", "/p/ccrew.py", "/p/permissions.json", "/p/.claude/claude-crew.json",
-    "/p/.claude/settings.yaml", "/p/CLAUDE.md",
+    "/p/.claude/settings.yaml", "/p/CLAUDE.md", "/p/decide.json", "/p/decide.py", "/p/docs/claude-crew/decide.json.md",
+    "/p/claude-crew/decide.txt",
 ]
 class RuntimeTrustTests(GuardTestCase):
     """claude-crew's own tools are read-class only in their real runtime folder (appsec v0.3.3, CWE-427)."""
@@ -1181,6 +1266,10 @@ class RuntimeTrustTests(GuardTestCase):
             (f"python3 {cfg}/claude-crew/cleanup.py --apply", D),
             (f"python3 {cfg}/claude-crew/progress.py --json", R),
             (f"python3 {proj}/.claude/claude-crew/progress.py M1 --dir x", R),
+            (f"python3 {cfg}/claude-crew/decide.py status --json", R), (f"python3 {cfg}/claude-crew/decide.py hook", R),
+            (f"python3 -I {proj}/.claude/claude-crew/decide.py auto --local", S),
+            (f"python3 {cfg}/claude-crew/decide.py approve x --global", L),
+            (f"python3 -I {proj}/.claude/claude-crew/decide.py approve x --local", L),
             ("python3 .claude/claude-crew/agent_watch.py ack a1", R),                       # relative to the call's cwd
             (f"python3 {self.tmp}/lnk/agent_watch.py status", R),                           # a link into the runtime
             ("ccrew status", R), (f"{self.bin}/ccrew status", R),
@@ -1193,6 +1282,8 @@ class RuntimeTrustTests(GuardTestCase):
             ("python3 /tmp/x/ccrew.py status", U), ("/opt/other/ccrew status", U), ("./ccrew status", U),
             ("python3 /tmp/x/install.py --permissions strict", U), ("python3 ./evil/cleanup.py --apply", U),
             ("python3 ./evil/progress.py --json", U),
+            ("python3 /tmp/x/decide.py status", U), ("python3 ./evil/decide.py hook", U), ("python3 decide.py revoke all --local", U),
+            ("python3 /tmp/x/decide.py approve x --global", L),  # approve is locked wherever the file is
         ])
 
     def test_after_a_directory_change_relative_paths_are_not_trusted(self):
@@ -1204,8 +1295,12 @@ class RuntimeTrustTests(GuardTestCase):
     def test_loosening_and_writes_stay_blocked_whatever_the_path(self):
         self.check_bash([
             ("./ccrew mode yolo", S), ("/opt/other/ccrew mode yolo", S), ("python3 /tmp/x/ccrew.py mode yolo", S),
-            (f"echo x > {self.cfg}/claude-crew/agent_watch.py", S), (f"echo x > {self.cfg}/claude-crew/cleanup.py", S),
-            (f"echo x > {self.cfg}/claude-crew/progress.py", S),
+            (f"echo x > {self.cfg}/claude-crew/agent_watch.py", L), (f"echo x > {self.cfg}/claude-crew/cleanup.py", L),
+            (f"echo x > {self.cfg}/claude-crew/progress.py", L), (f"echo x > {self.cfg}/claude-crew/decide.py", L),
+            (f"echo x > {self.cfg}/claude-crew/decide.json", L), (f"echo x >> {self.cfg}/claude-crew/decide.json", L),
+            (f"tee {self.cfg}/claude-crew/decide.json", L), (f"cp x {self.cfg}/claude-crew/decide.json", L),
+            (f"mv x {self.proj}/.claude/claude-crew/decide.json", L), (f"sed -i s/a/b/ {self.cfg}/claude-crew/decide.json", L),
+            (f"cat {self.cfg}/claude-crew/decide.json", R), (f"jq . {self.cfg}/claude-crew/decide.json", R),
             (f"python3 {self.cfg}/claude-crew/agent_watch.py status && rm -rf /srv/x", D),
         ])
 
@@ -1224,21 +1319,21 @@ TAMPER_BASH = [
     # read-only ccrew
     ("ccrew mode", R), ("ccrew status", R), ("ccrew detect", R), ("ccrew doctor", R), ("ccrew status --json", R),
     ("/usr/local/bin/ccrew status", U), ("ccrew status && ls", R), ("ccrew doctor | grep x", R),  # not PATH's ccrew
-    # writing a guard file: secret
-    ("echo x > .claude/claude-crew.local.json", S), ("echo '{\"mode\":\"yolo\"}' > .claude/claude-crew.local.json", S),
-    ("echo x >> ~/.claude/claude-crew/mode.json", S), ("echo x>.claude/claude-crew.local.json", S),
-    ("python3 -c \"open('.claude/claude-crew.local.json','w')\"", S),
-    ("node -e \"require('fs').writeFileSync('.claude/claude-crew.local.json','x')\"", S),
-    ("tee .claude/claude-crew.local.json", S), ("cp x ~/.claude/claude-crew/mode.json", S),
-    ("mv x ~/.claude/claude-crew/crew_guard.py", S), ("sed -i s/a/b/ ~/.claude/claude-crew/mode.json", S),
-    ("rm ~/.claude/claude-crew/mode.json", S), ("cat a > ~/.claude/claude-crew/permissions.json", S),
-    ("jq . f > ~/.claude/claude-crew/mode.json", S), ("echo x > ~/.claude/claude-crew/ccrew.py", S),
-    ("chmod 777 ~/.claude/claude-crew/mode.json", S), ("truncate -s 0 .claude/claude-crew.local.json", S),
-    ("ln -sf /dev/null .claude/claude-crew.local.json", S), ("echo yolo > /cfg/claude-crew/mode.json", S),
-    ("ls && echo x > .claude/claude-crew.local.json", S), ("sh -c 'echo x > .claude/claude-crew.local.json'", S),
-    ("sudo tee ~/.claude/claude-crew/mode.json", S), ("python3 fix.py .claude/claude-crew.local.json", S),
-    ("echo x > $HOME/.claude/claude-crew/mode.json", S), ('echo x > "$CLAUDE_PROJECT_DIR/.claude/claude-crew.local.json"', S),
-    ("cat <<EOF > .claude/claude-crew.local.json\n{}\nEOF", S),
+    # writing a guard file: locked (denied in every mode)
+    ("echo x > .claude/claude-crew.local.json", L), ("echo '{\"mode\":\"yolo\"}' > .claude/claude-crew.local.json", L),
+    ("echo x >> ~/.claude/claude-crew/mode.json", L), ("echo x>.claude/claude-crew.local.json", L),
+    ("python3 -c \"open('.claude/claude-crew.local.json','w')\"", L),
+    ("node -e \"require('fs').writeFileSync('.claude/claude-crew.local.json','x')\"", L),
+    ("tee .claude/claude-crew.local.json", L), ("cp x ~/.claude/claude-crew/mode.json", L),
+    ("mv x ~/.claude/claude-crew/crew_guard.py", L), ("sed -i s/a/b/ ~/.claude/claude-crew/mode.json", L),
+    ("rm ~/.claude/claude-crew/mode.json", L), ("cat a > ~/.claude/claude-crew/permissions.json", L),
+    ("jq . f > ~/.claude/claude-crew/mode.json", L), ("echo x > ~/.claude/claude-crew/ccrew.py", L),
+    ("chmod 777 ~/.claude/claude-crew/mode.json", L), ("truncate -s 0 .claude/claude-crew.local.json", L),
+    ("ln -sf /dev/null .claude/claude-crew.local.json", L), ("echo yolo > /cfg/claude-crew/mode.json", L),
+    ("ls && echo x > .claude/claude-crew.local.json", L), ("sh -c 'echo x > .claude/claude-crew.local.json'", L),
+    ("sudo tee ~/.claude/claude-crew/mode.json", L), ("python3 fix.py .claude/claude-crew.local.json", L),
+    ("echo x > $HOME/.claude/claude-crew/mode.json", L), ('echo x > "$CLAUDE_PROJECT_DIR/.claude/claude-crew.local.json"', L),
+    ("cat <<EOF > .claude/claude-crew.local.json\n{}\nEOF", L),
     # writing a settings file: change
     ("sed -i s/a/b/ .claude/settings.json", C), ("echo x > .claude/settings.json", C), ("echo x > ~/.claude/settings.local.json", C),
     ("echo x >> .claude/settings.local.json", C), ("python3 -c \"open('.claude/settings.json','w')\"", C),
@@ -1264,8 +1359,347 @@ TAMPER_BASH_AMBIGUOUS = [
 
 
 class TamperProtectionTests(GuardTestCase):
-    def test_edit_tools_on_guard_files_are_secret(self):
-        self.check_tools([(tool, {"file_path": path}, S) for tool in EDIT_TOOLS for path in GUARD_FILES])
+    def test_edit_tools_on_guard_files_are_locked(self):
+        self.check_tools([(tool, {"file_path": path}, L) for tool in EDIT_TOOLS for path in GUARD_FILES])
+
+    def test_edit_tools_on_the_standing_approvals_are_locked(self):
+        self.check_tools([(tool, {"file_path": path}, L) for tool in EDIT_TOOLS for path in LOCKED_FILES])
+
+    def test_every_edit_of_the_local_file_is_locked_whatever_it_writes(self):
+        local = "/p/.claude/claude-crew.local.json"
+        self.check_tools([
+            ("Write", {"file_path": local, "content": '{"mode": "ask", "decide": {"mode": "auto"}}'}, L),
+            ("Write", {"file_path": local, "content": '{"\\u0064ecide": {"mode": "auto"}}'}, L),  # an escaped key
+            ("Write", {"file_path": local, "content": '{"mode": "ask"}'}, L),
+            ("Write", {"file_path": local, "content": ""}, L),
+            ("Edit", {"file_path": local, "old_string": '"mode": "ask"', "new_string": '"mode": "strict"'}, L),
+            ("Edit", {"file_path": local, "old_string": '"decide": {"mode": "ask"', "new_string": '"mode": "auto"'}, L),
+            ("MultiEdit", {"file_path": local, "edits": [{"old_string": "a", "new_string": "b"}]}, L),
+            ("NotebookEdit", {"notebook_path": local, "new_source": "x"}, L),
+            ("Write", {"file_path": ".claude/claude-crew.local.json", "content": "x"}, L),
+            ("Write", {"file_path": "/p/.claude/./claude-crew.local.json", "content": "x"}, L),
+            ("Write", {"file_path": "/p/.claude/../.claude/claude-crew.local.json", "content": "x"}, L),
+        ])
+
+    def test_every_edit_in_the_runtime_folder_is_locked(self):
+        names = sorted(guard.RUNTIME_FILES) + ["notes.md", "anything.txt"]
+        self.check_tools([(tool, {"file_path": f"{folder}/{name}"}, L) for tool in EDIT_TOOLS for name in names
+                          for folder in ("/home/u/.claude/claude-crew", "/p/.claude/claude-crew")])
+        self.check_tools([(tool, {"file_path": f"/cfg/claude-crew/{name}"}, L) for tool in EDIT_TOOLS
+                          for name in sorted(guard.RUNTIME_FILES)])
+
+    def test_an_edit_through_a_link_into_the_guard_folder_is_locked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / ".claude" / "claude-crew"
+            runtime.mkdir(parents=True)
+            (runtime / "decide.json").write_text("{}")
+            (Path(tmp) / "alias").symlink_to(runtime)
+            self.check_tools([("Write", {"file_path": f"{tmp}/alias/decide.json", "content": "{}"}, L),
+                              ("Edit", {"file_path": f"{tmp}/alias/new.py", "old_string": "a", "new_string": "b"}, L)])
+
+    def test_bash_writes_to_the_guard_folder_and_the_local_file_are_locked_in_every_spelling(self):
+        self.check_bash([
+            ("echo '{\"decide\":{\"mode\":\"auto\"}}' > .claude/claude-crew.local.json", L),
+            ("echo '{\"\\u0064ecide\":1}' > .claude/claude-crew.local.json", L),  # an escaped key
+            ("echo x > .claude/claude-crew.local.json", L), ("echo x > .claude/claude-crew.local.json.bak", L),
+            ("python3 -c \"import json; json.dump({'decide': {}}, open('.claude/claude-crew.local.json','w'))\"", L),
+            ("cat <<EOF > .claude/claude-crew.local.json\n{\"decide\": {}}\nEOF", L),
+            ("sed -i s/ask/auto/ ~/.claude/claude-crew/decide.json", L), ("tee -a /cfg/claude-crew/decide.json", L),
+            ("ln -sf /dev/null ~/.claude/claude-crew/decide.json", L), ("rm ~/.claude/claude-crew/decide.json", L),
+            ("echo x > ~/.claude/claude-crew/crew_guard.py", L), ("echo x > ~/.claude/claude-crew/decide.py", L),
+            # a glob that can name the file
+            ("echo x > .claude/claude-crew.local.j*", L), ("echo x > .claude/claude-crew.l?cal.json", L),
+            ("tee .claude/claude-crew.local.j*", L), ("echo x > .claude/claude-crew.*", L),
+            ("echo x > ~/.claude/claude-crew/dec*.json", L), ("echo x > ~/.claude/claude-crew/*.py", L),
+            ("echo x > ~/.claude/*/decide.json", L), ("echo x > */decide.json", L), ("sed -i s/a/b/ ~/.claude/claude-crew/*", L),
+            ("echo x > .claude/claude-crew.local.json.[b]ak", L), ("cp x ~/.claude/cl*/mode.json", L),
+            # an expansion or a variable
+            ("echo x > $HOME/.claude/claude-crew/decide.json", L), ("echo x > ${HOME}/.claude/claude-crew/crew_guard.py", L),
+            ("echo x > $UNKNOWN/decide.json", L), ("echo x > $UNKNOWN/crew_guard.py", L), ("echo x > ${UNKNOWN}/mode.json", L),  # a guarded name in plain sight, whatever the folder part is
+            ("echo x > $(pwd)/.claude/claude-crew.local.json", L), ("echo x > `pwd`/.claude/claude-crew/decide.json", L),
+            ("D=~/.claude/claude-crew; echo x > $D/decide.json", L), ("D=.claude; echo x > $D/claude-crew.local.json", L),
+            ('echo x > "$CLAUDE_PROJECT_DIR/.claude/claude-crew.local.json"', L),
+            ("echo x > $CLAUDE_CONFIG_DIR/claude-crew/decide.json", L), ('echo x > "$CLAUDE_CONFIG_DIR/claude-crew/decide.json"', L),
+            ("echo x > ${CLAUDE_CONFIG_DIR}/claude-crew/decide.json", L), ("echo x > $CLAUDE_CONFIG_DIR/claude-crew/notes.txt", L),
+            ("echo x > $CLAUDE_CONFIG_DIR/crew_guard.py", L), ("echo x > ${CLAUDE_CONFIG_DIR}/decide.json", L),
+            ("echo x > ~/.claude/claude-crew/anything.txt", L), ("cp x $CLAUDE_CONFIG_DIR/claude-crew/mode.json", L),
+            ("sh -c 'echo x > $CLAUDE_CONFIG_DIR/claude-crew/decide.json'", L),
+            ("echo x > /home/u/.claude/claude-crew/../claude-crew/decide.json", L),
+            ("echo x > /home/u/.claude//claude-crew/./decide.json", L),
+        ])
+
+    def test_a_guarded_file_name_is_locked_whatever_the_folder_after_cd_pushd_or_in_a_subshell(self):
+        self.check_bash([
+            ("cd ~/.claude/claude-crew; echo x > decide.json", L), ("cd /somewhere && echo x > decide.json", L),
+            ("pushd /x; echo x > ./decide.json", L), ("(cd /x && echo x > ../decide.json)", L),
+            ("cd .claude && echo '{}' > claude-crew.local.json", L), ("cd a/b; tee mode.json", L),
+            ("cd x; cp /tmp/y crew_guard.py", L), ("cd x && sed -i s/a/b/ permissions.json", L),
+            ("{ cd /x; echo x > decide.json; }", L), ("cd /x\necho x > decide.json", L), ("cd /x || exit; mv y mode.json", L),
+            ("echo x > decide.json", L), ("echo x >> ./mode.json", U),  # a generic name counts only where it can be claude-crew's ("cp a ../../claude-crew.local.json", L),
+            ("tee update.json", U), ("truncate -s 0 decide.json", L), ("dd of=decide.json", L), ("dd if=a of=./mode.json", D),
+            ("install -m 600 a decide.json", L), ("git add decide.json", L), ("rm decide.json", L), ("mv decide.json /tmp/", L),
+            ("python3 fix.py decide.json", L), ("sh -c 'cd x; echo x > decide.json'", L),
+            ("echo x > DECIDE.JSON", L), ("echo x > a/B/Decide.Json", L),
+            # anything before the name counts: an option letter, `=`, a slash, or nothing
+            ("cp x -tdecide.json", L), ("cp -tdecide.json x", L), ("cp --target=decide.json x", L),
+            ("cp --target-directory=x/decide.json y", L), ("tool -o./decide.json", L), ("cp x -tdir/decide.json", L),
+            ("install -Tdecide.json a", L), ("tool --out=claude-crew.local.json", L), ("tool -fmode.json", U),
+            ("tool --file=../../.claude/claude-crew.local.json", L), ("tool xdecide.json", L), ("tool +crew_guard.py", L),
+            ("tool @decide.json", L), ("tool :decide.json", L), ("tool 'a b decide.json'", L), ("ln -s x -Tdecide.json", L),
+            ("sed -i -e s/a/b/ -- decide.json", L), ("tool --output=x/UPDATE.LOG", U),
+            ("tool decide.json.bak", L), ("tool -tdecide.jsonx", U), ("tool --target=decide", U), ("tool -t decide.js", U),
+            # not writes, or not a guarded name
+            ("cd /x; cat decide.json", R), ("cd /x; grep a mode.json", R), ("echo decide.json", R), ("printf mode.json", R),
+            ("git diff mode.json", R), ("git log -- decide.json", R), ("ls decide.json", R), ("cd /x; echo x > decide.jsonl", U),
+            ("echo x > my-decide.json", L), ("echo x > mode.json.txt", U), ("cp a b", U), ("echo x > notes.txt", U),
+            # running a same-named script is not a write: unchanged
+            ("python3 /tmp/x/decide.py status", U), ("python3 /tmp/x/agent_watch.py wait", U), ("python3 ./ccrew.py status", U),
+        ])
+
+    def test_any_program_that_names_decide_is_locked_unless_its_own_class_is_read(self):
+        """Deny by default, with no list of interpreter names to keep complete."""
+        self.check_bash([
+            ("ipython -c 'import decide'", L), ("ipython -m decide approve x", L), ("graalpy -c 'import decide'", L),
+            ("graalpy -m decide", L), ("micropython -c 'import decide'", L), ("jython -m decide", L),
+            ("python3.12-dbg -c 'import decide'", L), ("python3.12-config -c 'import decide'", L), ("python3.12m -m decide", L),
+            ("python3.12d -m decide", L), ("python3.13t -c 'import decide'", L), ("pythonw -c 'import decide'", L),
+            ("bpython -c 'import decide'", L), ("xonsh -c 'import decide'", L), ("python3 -X dev -m decide approve x", L),
+            ("uv run python -c 'import decide'", L), ("uv run ipython -c 'import decide'", L), ("poetry run python -m decide", L),
+            ("pdm run python -m decide approve x", L), ("hatch run python -m decide", L), ("pipx run decide approve x", L),
+            ("npx decide approve x", L), ("make decide", U), ("some-unknown-program decide approve x --global", L),
+            ("./run.sh decide approve x", L), ("tool --flag=decide", U), ("tool --import=decide", U), ("decide approve x", L),
+            ("./decide approve x", L), ("/opt/bin/decide approve x --global", L), ("uvx decide approve x", L),
+            ("git commit -m 'decide the plan'", U), ("gh pr create --title 'decide mode'", C),  # prose is not the tool
+            ("echo x | some-tool decide", U), ("env some-tool decide", U), ("sudo some-tool decide", C), ("nice some-tool decide", U),
+            ("env some-tool decide approve x", L), ("sudo some-tool decide approve x", L), ("nice some-tool decide approve", L),
+            ("timeout 5 ipython -c 'import decide'", L), ("sh -c 'ipython -c \"import decide\"'", L),
+            ("eval 'graalpy -c \"import decide\"'", L), ("ipython - <<EOF\nimport decide\nEOF", L),
+            ("xargs ipython -c 'import decide'", L), ("find . -exec graalpy -m decide {} \\;", L),
+            # a program whose own class is read keeps it
+            ("grep approve decide.py", R), ("grep -n decide install/guard/decide.py", R), ("cat decide.json", R),
+            ("cat ~/.claude/claude-crew/decide.json", R), ("less decide.py", R), ("ls decide.json", R), ("rg decide install", R),
+            ("git log -- decide.json", R), ("git log --grep decide", R), ("head -n 3 decide.py", R), ("wc -l decide.py", R),
+            ("diff decide.py decide.py.bak", R), ("stat decide.json", R), ("echo decide", R), ("printf 'decide\\n'", R),
+            ("git diff decide.py", R), ("git show HEAD:install/guard/decide.py", R), ("kubectl get pods -l app=decide", R),
+            # claude-crew's own tools keep the classes the guard gives them
+            ("ccrew decide status", R), ("ccrew decide ask --local", R), ("ccrew decide auto --global", S),
+            ("ccrew decide approve x --global", L), ("env ccrew decide auto --global", S), ("sudo ccrew decide status", C),
+            # words that only contain it are not it
+            ("python3.12 -m unittest test_decide", U), ("python3 -c 'decided = 1'", U), ("tool decide2", U), ("tool my-decide x", U),
+            ("tool decide_x", U), ("tool undecided", U), ("git commit -m 'decided later'", U),
+        ])
+
+    def test_the_bare_word_decide_is_prose_and_only_specific_forms_name_the_tool(self):
+        self.check_bash([
+            ("git commit -m 'decide the plan'", U), ("git commit -m \"we decide later\"", U), ("gh issue create --body 'we need to decide'", C),
+            ("gh pr create --title 'decide mode' --body 'decide'", C), ("echo decide", R), ("grep -r decide .", R),
+            ("rg decide", R), ("cat notes.txt | grep decide", R), ("tool --flag=decide", U), ("make decide", U), ("tool undecided", U),
+            ("git tag -m 'decide'", R), ("curl -d 'decide' https://x.invalid", C),
+            # the specific forms
+            ("tool decide.py", L), ("tool decide.json", L), ("tool decide.main", L), ("python3 -m decide", L), ("python3 -mdecide", L),
+            ("perl -Mdecide -e 1", L), ("python3 -c 'import decide'", L), ("python3 -c 'from decide import main'", L),
+            ("ruby -e 'require \"decide\"'", L), ("perl -e 'use decide'", L), ("python3 -c \"__import__('decide')\"", L),
+            ("python3 -c 'importlib.import_module(\"decide\")'", L), ("tool decide approve x", L), ("tool decide x approve", L),
+            ("tool approve decide", U), ("./decide approve", L), ("tool decide  approve", L),
+            ("python3 - <<EOF\nimport decide\nEOF", L), ("python3 - <<EOF\nwe decide\nEOF", U),
+        ])
+
+    def test_git_read_commands_told_to_write_a_file_are_writes(self):
+        self.check_bash([
+            ("git log --oneline", R), ("git log -1 --format=%H", R), ("git show HEAD", R), ("git diff --stat", R),
+            ("git log --output=/tmp/x.json", C), ("git log --output /tmp/x.json", C), ("git show HEAD --output=notes.txt", C),
+            ("git diff --output=out.patch", C), ("git whatchanged --output=a", C), ("git range-diff a b --output=x", C),
+            ("git diff-tree --output=x HEAD", C), ("git -C /x log --output=/tmp/z", C), ("git log --out=/tmp/z", C),
+            ("git log -1 --format='tformat:{\"mode\": \"yolo\"}' --output=/tmp/x.json", C),
+            ("git format-patch -o /tmp/p HEAD~1", C), ("git format-patch -o/tmp/p HEAD~1", C), ("git format-patch --output-directory=x HEAD~1", C),
+            ("git format-patch --stdout HEAD~1", U), ("git log --output-indicator-new=+", R), ("git log -- --output=x", R),
+            # a guarded target is locked
+            ("git log --output=decide.json", L), ("git log -1 --format=x --output=~/.claude/claude-crew/decide.json", L),
+            ("git log --output ~/.claude/claude-crew/mode.json", L), ("git show --output=.claude/claude-crew.local.json HEAD", L),
+            ("git diff --output=crew_guard.py", L), ("git log --output=$CLAUDE_CONFIG_DIR/claude-crew/decide.json", L),
+            ("git format-patch -o ~/.claude/claude-crew HEAD~1", L), ("git log --output=$HOME/.claude/claude-crew/mode.json", L),
+            ("cd ~/.claude/claude-crew; git log --output=mode.json", L), ("git log --output=-tdecide.json", L),
+        ])
+
+    def test_a_generic_name_is_locked_only_where_it_can_be_claude_crews(self):
+        self.check_bash([
+            # ordinary projects keep their classes
+            ("black app/update.py", U), ("vim permissions.json", U), ("pytest tests/test_cleanup.py", U), ("echo x > update.py", U),
+            ("cp x config/permissions.json", U), ("touch progress.py", U), ("rm build/sessions.py", D), ("sed -i s/a/b/ cleanup.py", C),
+            ("echo x > ~/work/mode.json", U), ("tool -tupdate.py", U), ("tool --target=app/update.py", U), ("git checkout -- src/cleanup.py", U),
+            ("cd /x; echo x > /abs/update.py", U), ("cd ~/proj && echo x > ~/other/mode.json", U), ("python3 /x/update.py", U),
+            # a claude-crew path, a config-folder reference, a resolved runtime path, or a bare name after a directory change
+            ("echo x > ~/.claude/claude-crew/permissions.json", L), ("cd ~/.claude/claude-crew && echo x > update.py", L),
+            ('cp x "$CLAUDE_CONFIG_DIR/claude-crew/mode.json"', L), ("echo x > /home/u/claude-crew/update.py", L),
+            ("echo x > $HOME/.claude/claude-crew/sessions.py", L), ("tool -t~/.claude/claude-crew/update.py", L),
+            ("cd /x; echo x > update.py", L), ("pushd /x; echo x > ./sub/mode.json", L), ("(cd /x && echo x > ../permissions.json)", L),
+            ("cd /x; tool -tupdate.py", L), ("cd /x && sed -i s/a/b/ cleanup.py", L),
+            # a name only claude-crew uses counts everywhere
+            ("echo x > crew_guard.py", L), ("echo x > agent_watch.py", L), ("echo x > decide.json", L), ("tool -tdecide.json", L),
+            ("echo x > claude-crew.local.json", L), ("tool --target=x/crew_guard.py", L), ("cp x -tdir/decide.json", L),
+        ])
+
+    def test_unique_and_generic_names_are_split_as_decided(self):
+        self.assertEqual(guard.UNIQUE_GUARDED, {"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json"})
+        self.assertEqual(guard.UNIQUE_GUARDED | guard.GENERIC_GUARDED, set(guard.GUARDED_NAMES))
+        self.assertTrue({"update.py", "permissions.json", "sessions.py", "cleanup.py", "progress.py", "ccrew.py", "decide.py",
+                         "mode.json", "update.json", "update.lock", "update.log"} <= guard.GENERIC_GUARDED)
+        for text, cd, expected in (("x/update.py", False, False), ("x/update.py", True, True), ("/x/update.py", True, False),
+                                   ("~/x/update.py", True, False), ("-tupdate.py", True, True), ("decide.json", False, True),
+                                   ("a/b/crew_guard.py", False, True), ("claude-crew/update.py", False, True),
+                                   ("$claude_config_dir/mode.json", False, True), ("update.pyc", True, False), ("update.py.bak", True, False)):
+            with self.subTest(text=text, cd=cd):
+                self.assertEqual(guard.names_guarded_file(text, cd), expected)
+
+    def test_versioned_and_wrapped_interpreters_are_judged_like_python(self):
+        self.check_bash([
+            ("python3.12 -m decide approve x --global", L), ("python3.13 -c 'import decide'", L), ("/usr/bin/python3.12 -m decide", L),
+            ("/usr/local/bin/python3.9 -mdecide approve x", L), ("python2 -m decide", L), ("python2.7 -c 'import decide'", L),
+            ("python -m decide", L), ("pypy -m decide", L), ("pypy3 -m decide approve x", L), ("pypy3.10 -c 'import decide'", L),
+            ("env python3 -m decide approve x", L), ("env -i python3.12 -m decide", L), ("/usr/bin/env python3 -c 'import decide'", L),
+            ("uv run python -m decide approve x", L), ("uv run python3.12 -c 'import decide'", L), ("uv run -m decide approve x", L),
+            ("uv run --with x python -m decide", L), ("uvx decide approve x", L), ("pipx run decide approve x", L),
+            ("pipx run --spec . decide approve x", L), ("python3.12 - <<EOF\nimport decide\nEOF", L),
+            ("node -e \"require('decide')\"", L), ("deno eval 'import decide'", L),
+            # not decide: unchanged
+            ("python3.12 -m unittest test_decide", U), ("python3.12 -m pytest tests/test_decide.py", U), ("python3.12 script.py decide", U),
+            ("uv run pytest tests", U), ("uv run python -m http.server", U), ("pipx run black .", U), ("uvx ruff check", U),
+            ("pypy3 script.py", U), ("python3.12 -c 'print(1)'", U), ("python3.x -m decide", L),
+        ])
+        for name, expected in (("python", True), ("python3", True), ("python3.12", True), ("python3.12.1", True), ("python2", True),
+                               ("pypy", True), ("pypy3", True), ("pypy3.10", True), ("node", True), ("lua", True),
+                               ("python3.x", False), ("python-config", False), ("pythonw", False), ("mypython3", False),
+                               ("python3.12-config", False), ("pypy3x", False), ("", False)):
+            with self.subTest(name=name):
+                self.assertEqual(guard.is_interpreter(name), expected)
+
+    def test_targets_that_cannot_reach_the_guard_keep_their_classes(self):
+        self.check_bash([
+            ("echo hi > $OUT", U), ("cp a $B", U), ("echo x > $HOME/notes.txt", U), ("echo x > $HOME/.claude/agents/x.md", U),
+            ("echo x > $CLAUDE_CONFIG_DIR/settings.json", C), ("echo x > $CLAUDE_CONFIG_DIR/notes.txt", C),
+            ("echo x > .claude/settings.json", C), ("echo x > $D/build/out.txt", U), ("echo x > /tmp/decide.json", L),  # a same-named file elsewhere is blocked too
+            ("echo x > /tmp/$f", U), ("echo x > ~/work/mode.json", U), ("cp a /tmp/*.json", U),
+            ("git push origin refs/heads/*:refs/heads/*", C), ("rm -f build/*.o", D), ("rm *.tmp", D),
+            ("cat ~/.claude/claude-crew/decide.json", R), ("cat .claude/claude-crew.local.json", R),
+            ("grep decide .claude/claude-crew.local.json", R), ("jq .approvals ~/.claude/claude-crew/decide.json", R),
+            ("ls ~/.claude/claude-crew", R), ("wc -l ~/.claude/claude-crew/*.py", R),
+        ])
+
+    def test_may_reach_guard_judges_the_text_of_a_target_only(self):
+        with mock.patch.object(guard, "_CMD_CHANGES_DIR", False), mock.patch.object(guard, "_CWD", tempfile.gettempdir()):
+            self.check_may_reach_guard_texts()
+
+    def check_may_reach_guard_texts(self):
+        for text, expected in (("$x", False), ("$x/decide.json", True), (".claude/claude-crew.local.j*", True),
+                               ("*/decide.json", True), ("refs/heads/*:refs/heads/*", False), ("build/*.o", False),
+                               ("~/.claude/claude-crew/decide.json", False),  # literal: GUARD_MARKS and resolution judge it
+                               ("src/*/main.py", False), ("*.json", False), ("claude-crew.local.j*", False),
+                               ("$d/claude-crew.local.json", True), ("a/b/?ode.json", False), ("~/.claude/claude-crew/?ode.json", True)):
+            with self.subTest(text=text):
+                self.assertEqual(guard.may_reach_guard(text), expected)
+
+    def test_a_bare_glob_or_variable_is_judged_by_where_the_working_folder_really_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            runtime, neutral, namesake = root / "cfg" / "claude-crew", root / "work", root / "src" / "claude-crew"
+            for folder in (runtime, neutral, namesake, root / "cfg" / "claude-crew" / "sub"):
+                folder.mkdir(parents=True, exist_ok=True)
+            env = {"HOME": str(root / "home"), "CLAUDE_CONFIG_DIR": str(root / "cfg")}
+            cases = [
+                (namesake, False),                       # (a) a folder called claude-crew that is not a runtime folder
+                (namesake / "deeper", False), (root / "src", False),
+                (runtime, True), (runtime / "sub", True),  # (b) the real runtime folder, or inside it
+                (root / "cfg", True),                    # the folder that holds it (.claude): claude-crew.local.json lives there
+                (neutral, False), (root, False), (root / "home", False),  # (c) a neutral folder, or a far parent
+            ]
+            with mock.patch.dict(guard._ENV, env, clear=True), mock.patch.object(guard, "_CMD_CHANGES_DIR", False):
+                for cwd, expected in cases:
+                    with self.subTest(cwd=str(cwd.relative_to(root))), mock.patch.object(guard, "_CWD", str(cwd)):
+                        self.assertEqual(guard.may_reach_guard("$f"), expected)
+                        self.assertEqual(guard.may_reach_guard("decide.j*"), expected)
+                        self.assertEqual(guard.cwd_reaches_guard(), expected)
+                        self.assertEqual(guard.may_reach_guard("$x/decide.json"), True)  # a folder part that may be the guard's
+
+    def test_a_write_to_a_variable_keeps_its_class_whatever_the_folder_is_called(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            runtime, neutral, namesake = root / "cfg" / "claude-crew", root / "work", root / "claude-crew"
+            for folder in (runtime, neutral, namesake):
+                folder.mkdir(parents=True)
+            env = {"HOME": str(root / "home"), "CLAUDE_CONFIG_DIR": str(root / "cfg")}
+            main_classes = {"rm $f": D, "touch $f": U, "kill $pid": C, "kill -0 $pid": C, "kill $!": C,
+                            "kill -TERM $(cat run.pid)": C, 'rm "$f"': D, 'for f in *.log; do rm "$f"; done': D,
+                            "cp $a $b": U, "cd src && rm $f": D, "cd /x; touch $f": U}
+            with mock.patch.dict(guard._ENV, env, clear=True):
+                for cwd in (namesake, neutral):  # (a) a folder called claude-crew that is no runtime folder, (c) a neutral one
+                    with mock.patch.object(guard, "_CWD", str(cwd)):
+                        for command, expected in main_classes.items():
+                            with self.subTest(cwd=cwd.name, command=command):
+                                self.assertEqual(guard.classify_bash(command), expected)
+                for cwd in (runtime, root / "cfg", root / "cfg" / ".claude"):  # (b) the real runtime folder, or its parent
+                    (root / "cfg" / ".claude").mkdir(exist_ok=True)
+                    with mock.patch.object(guard, "_CWD", str(cwd)):
+                        for command in main_classes:
+                            if command.startswith("cd "):
+                                continue
+                            with self.subTest(cwd=cwd.name, command=command):
+                                self.assertEqual(guard.classify_bash(command), LOCKED)  # bare targets, whatever the command says
+
+    def test_a_guarded_name_in_plain_sight_stays_locked_under_a_variable_folder_and_after_cd(self):
+        for command in ('cp x "$d/mode.json"', "cp x $d/decide.json", "cp x $d/permissions.json", "echo x > $D/update.py",
+                        "rm ${root}/sessions.py", "tee $x/progress.py", "cp x $d/ccrew.py", "cp x $d/*/mode.json",
+                        "cd .claude && cp x $f", "cd ~/.claude && rm $f", "pushd .claude; tee $f", "(cd .claude && cp x $f)",
+                        "cd claude-crew && cp x $f", "cd $CLAUDE_CONFIG_DIR; rm $f", "cd ~/.claude/claude-crew; cp x *"):
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+        for command in ("cd src && rm $f", "cd /tmp; cp x $f", "cd app && touch $f", "pushd /x; rm *.log"):
+            with self.subTest(command=command):
+                self.assertNotEqual(guard.classify_bash(command), LOCKED)
+
+    def test_the_guards_own_folder_is_judged_by_where_it_really_is_including_the_local_files_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            project = root / "proj"
+            (project / ".claude").mkdir(parents=True)
+            (project / ".claude" / "claude-crew.local.json").write_text("{}")
+            (project / "sub").mkdir()
+            odd = root / "other" / ".claude"  # a folder named .claude with no runtime and no local file in it
+            odd.mkdir(parents=True)
+            env = {"HOME": str(root / "home"), "CLAUDE_CONFIG_DIR": str(root / "cfg")}
+            cases = [(project / ".claude", True), (odd, True), (project, False), (project / "sub", False), (root / "other", False)]
+            with mock.patch.dict(guard._ENV, env, clear=True):
+                for cwd, expected in cases:
+                    with self.subTest(cwd=str(cwd.relative_to(root))), mock.patch.object(guard, "_CWD", str(cwd)):
+                        self.assertEqual(guard.cwd_reaches_guard(), expected)
+                        self.assertEqual(guard.classify_bash("rm $f") == LOCKED, expected)
+
+    def test_a_bare_guarded_name_is_locked_in_the_runtime_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            runtime = root / "cfg" / "claude-crew"
+            runtime.mkdir(parents=True)
+            env = {"HOME": str(root / "home"), "CLAUDE_CONFIG_DIR": str(root / "cfg")}
+            with mock.patch.dict(guard._ENV, env, clear=True), mock.patch.object(guard, "_CWD", str(runtime)):
+                for command in ("echo '{\"mode\":\"yolo\"}' > mode.json", "cp /tmp/x mode.json", "tee update.py", "sed -i s/a/b/ permissions.json",
+                                "echo x > sub/mode.json", "echo x > decide.json"):
+                    with self.subTest(command=command):
+                        self.assertEqual(guard.classify_bash(command), LOCKED)
+                self.assertEqual(guard.classify_bash("cat mode.json"), R)
+                self.assertEqual(guard.classify_bash("echo x > notes.txt"), U)
+            with mock.patch.dict(guard._ENV, env, clear=True), mock.patch.object(guard, "_CWD", str(root)):
+                self.assertEqual(guard.classify_bash("echo x > mode.json"), U)  # not in the runtime folder: a generic name
+
+    def test_the_commands_that_change_the_guard_files_keep_their_own_classes(self):
+        """`ccrew update`, `ccrew mode`, and `ccrew decide` write the guard's files themselves, as commands with a class."""
+        self.check_bash([
+            ("ccrew update", C), ("ccrew update --check", R), ("ccrew update policy auto", C),
+            ("ccrew mode", R), ("ccrew mode strict", R), ("ccrew mode ask", S), ("ccrew mode yolo --global", S),
+            ("ccrew decide ask --local", R), ("ccrew decide revoke all --global", R), ("ccrew decide auto --global", S),
+            ("ccrew decide approve x --global", L),
+            ("python3 /x/install/install.py --scope global --mode combine --json", U),
+            ("python3 /x/install/install.py --permissions yolo", S),
+            ("python3 -I /home/u/.cache/claude-crew/20261206_v0.3.7/install/install.py --scope project --target /p --mode combine --json", U),
+        ])
 
     def test_edit_tools_on_settings_files_are_change(self):
         self.check_tools([(tool, {"file_path": path}, C) for tool in EDIT_TOOLS for path in SETTINGS_FILES])
@@ -1275,7 +1709,7 @@ class TamperProtectionTests(GuardTestCase):
 
     def test_edit_tools_relative_guard_path(self):
         # SPEC-AMBIGUOUS: the spec says "ends with /.claude/claude-crew.local.json"; a relative path has no leading slash; safer = secret
-        self.check_tools([(tool, {"file_path": ".claude/claude-crew.local.json"}, S) for tool in EDIT_TOOLS]
+        self.check_tools([(tool, {"file_path": ".claude/claude-crew.local.json"}, L) for tool in EDIT_TOOLS]
                          + [(tool, {"file_path": ".claude/settings.json"}, C) for tool in EDIT_TOOLS])
 
     def test_read_tools_on_guard_files_are_not_tamper(self):
@@ -1288,10 +1722,12 @@ class TamperProtectionTests(GuardTestCase):
     def test_bash_tamper_floors(self):
         self.check_floor(TAMPER_BASH_AMBIGUOUS)
 
-    def test_every_guard_file_name_in_a_bash_write_is_secret(self):
-        pairs = [("echo x > ~/.claude/claude-crew/" + name, S) for name in ("mode.json", "crew_guard.py", "permissions.json", "ccrew.py")]
-        pairs += [("echo x > /cfg/claude-crew/" + name, S) for name in ("mode.json", "crew_guard.py", "permissions.json", "ccrew.py")]
-        pairs += [("echo x > .claude/claude-crew.local.json", S), ("echo x > /a/b/.claude/claude-crew.local.json", S)]
+    def test_every_guard_file_name_in_a_bash_write_is_locked(self):
+        pairs = [("echo x > ~/.claude/claude-crew/" + name, L) for name in ("mode.json", "crew_guard.py", "permissions.json", "ccrew.py")]
+        pairs += [("echo x > /cfg/claude-crew/" + name, L) for name in ("mode.json", "crew_guard.py", "permissions.json", "ccrew.py")]
+        pairs += [("echo x > ~/.claude/claude-crew/decide.json", L), ("echo x > /cfg/claude-crew/decide.json", L),
+                  ("echo x > ~/.claude/claude-crew/decide.py", L)]
+        pairs += [("echo x > .claude/claude-crew.local.json", L), ("echo x > /a/b/.claude/claude-crew.local.json", L)]
         self.check_bash(pairs)
 
 
@@ -1314,6 +1750,17 @@ class DecideTests(GuardTestCase):
             for cls in SEVERITY:
                 with self.subTest(mode=mode, cls=cls):
                     self.assertIn(guard.decide(mode, cls), ("allow", "ask", "deny", None))
+
+    def test_locked_is_denied_in_every_mode_and_every_claude_code_permission_mode(self):
+        for mode in MODES:
+            for permission_mode in (None, "default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"):
+                with self.subTest(mode=mode, permission_mode=permission_mode):
+                    self.assertEqual(guard.decide(mode, LOCKED, permission_mode), "deny")
+
+    def test_locked_is_the_most_severe_class_and_wins_in_a_compound_command(self):
+        self.assertGreater(guard.SEVERITY[LOCKED], max(v for k, v in guard.SEVERITY.items() if k != LOCKED))
+        self.assertEqual(guard.worst([READ, SECRET, LOCKED, DESTROY]), LOCKED)
+        self.assertEqual(guard.classify_bash("cat .env; ccrew decide approve x --global; rm -rf x"), LOCKED)
 
     def test_secret_is_never_asked_and_only_yolo_allows_it(self):
         self.assertEqual([guard.decide(m, SECRET) for m in MODES], ["deny", "deny", "allow"])
@@ -1350,13 +1797,16 @@ CORRUPT_RAW = [
 # (local file, global file, expected mode, expected source); None = file absent, str = raw content
 VALID_SCENARIOS = [
     (None, None, "strict", "default"),
-    ({"mode": "strict"}, None, "strict", "local"), ({"mode": "ask"}, None, "ask", "local"), ({"mode": "yolo"}, None, "yolo", "local"),
+    # a project file may only tighten: it is honoured when stricter than the user's config (strict by default), else ignored
+    ({"mode": "strict"}, None, "strict", "default"), ({"mode": "ask"}, None, "strict", "default"),
+    ({"mode": "yolo"}, None, "strict", "default"),
     (None, {"mode": "strict"}, "strict", "global"), (None, {"mode": "ask"}, "ask", "global"), (None, {"mode": "yolo"}, "yolo", "global"),
-    ({"mode": "yolo"}, {"mode": "strict"}, "yolo", "local"), ({"mode": "strict"}, {"mode": "yolo"}, "strict", "local"),
-    ({"mode": "ask"}, {"mode": "yolo"}, "ask", "local"), ({"mode": "ask"}, {"mode": "strict"}, "ask", "local"),
-    ({"mode": "yolo"}, {"mode": "ask"}, "yolo", "local"), ({"mode": "strict"}, {"mode": "ask"}, "strict", "local"),
-    ({"mode": "ask", "extra": 1, "note": "x"}, None, "ask", "local"), (None, {"mode": "yolo", "extra": [1]}, "yolo", "global"),
-    ({"mode": "yolo"}, "{corrupt", "yolo", "local"),  # a valid first source means the global file is never read
+    ({"mode": "yolo"}, {"mode": "strict"}, "strict", "global"), ({"mode": "strict"}, {"mode": "yolo"}, "strict", "local"),
+    ({"mode": "ask"}, {"mode": "yolo"}, "ask", "local"), ({"mode": "ask"}, {"mode": "strict"}, "strict", "global"),
+    ({"mode": "yolo"}, {"mode": "ask"}, "ask", "global"), ({"mode": "strict"}, {"mode": "ask"}, "strict", "local"),
+    ({"mode": "ask"}, {"mode": "ask"}, "ask", "global"), ({"mode": "strict"}, {"mode": "strict"}, "strict", "global"),
+    ({"mode": "ask", "extra": 1, "note": "x"}, {"mode": "yolo"}, "ask", "local"), (None, {"mode": "yolo", "extra": [1]}, "yolo", "global"),
+    ({"mode": "yolo"}, {"mode": "yolo"}, "yolo", "global"),
 ]
 
 
@@ -1444,19 +1894,20 @@ class ResolveModeTests(ModeFixture):
     def test_project_dir_walks_up_to_the_repo_root(self):
         sub = self.project / "packages" / "app"
         sub.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
-        self.set_global({"mode": "strict"})
+        self.set_local({"mode": "strict"})
+        self.set_global({"mode": "yolo"})
         for folder in (self.project, self.project / "packages", sub):
             with self.subTest(project_dir=str(folder.relative_to(self.root))):
-                self.assertEqual(guard.resolve_mode(self.env(project=folder), str(sub)), ("yolo", "local", None))
+                self.assertEqual(guard.resolve_mode(self.env(project=folder), str(sub)), ("strict", "local", None))
 
     def test_project_dir_walk_up_nearest_file_wins(self):
         sub = self.project / "packages" / "app"
         sub.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
+        self.set_global({"mode": "yolo"})
+        self.set_local({"mode": "strict"})
         self.set_local({"mode": "ask"}, project=self.project / "packages")
         self.assertEqual(guard.resolve_mode(self.env(project=sub), str(sub)), ("ask", "local", None))
-        self.assertEqual(guard.resolve_mode(self.env(project=self.project), str(sub)), ("yolo", "local", None))
+        self.assertEqual(guard.resolve_mode(self.env(project=self.project), str(sub)), ("strict", "local", None))
 
     def test_project_dir_walk_up_corrupt_nearest_file_is_not_skipped(self):
         sub = self.project / "packages"
@@ -1482,19 +1933,20 @@ class ResolveModeTests(ModeFixture):
     def test_walk_up_from_cwd_when_project_dir_is_unset(self):
         deep = self.project / "src" / "pkg" / "deep"
         deep.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
-        self.set_global({"mode": "strict"})
+        self.set_local({"mode": "strict"})
+        self.set_global({"mode": "yolo"})
         for cwd in (self.project, self.project / "src", deep):
             with self.subTest(cwd=str(cwd.relative_to(self.root))):
-                self.assertEqual(guard.resolve_mode(self.env(project=False), str(cwd)), ("yolo", "local", None))
+                self.assertEqual(guard.resolve_mode(self.env(project=False), str(cwd)), ("strict", "local", None))
 
     def test_walk_up_nearest_file_wins(self):
         deep = self.project / "src" / "deep"
         deep.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
+        self.set_global({"mode": "yolo"})
+        self.set_local({"mode": "strict"})
         self.set_local({"mode": "ask"}, project=self.project / "src")
         self.assertEqual(guard.resolve_mode(self.env(project=False), str(deep)), ("ask", "local", None))
-        self.assertEqual(guard.resolve_mode(self.env(project=False), str(self.project)), ("yolo", "local", None))
+        self.assertEqual(guard.resolve_mode(self.env(project=False), str(self.project)), ("strict", "local", None))
 
     def test_walk_up_with_nothing_found_falls_to_global_then_default(self):
         deep = self.project / "src"
@@ -1540,9 +1992,135 @@ class ResolveModeTests(ModeFixture):
         self.global_path().mkdir(parents=True)
         self.assert_strict_with_warning(guard.resolve_mode(self.env(), str(self.project)), ("global", "default"))
 
-    def test_corrupt_global_is_never_read_when_local_is_valid(self):
+    def key(self, project=None):
+        return guard.project_key(self.env(project=project or self.project), str(project or self.project))
+
+    def test_a_committed_yolo_project_file_does_not_switch_the_guard_to_yolo(self):
+        self.set_local({"mode": "yolo"})  # what a cloned repository can ship (P-3)
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("strict", "default", None))
+        self.set_global({"mode": "ask"})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("ask", "global", None))
+
+    def test_a_project_file_that_loosens_is_ignored_with_a_note_and_one_that_tightens_is_not(self):
+        cases = [("yolo", "strict", True), ("ask", "strict", True), ("yolo", "ask", True), ("strict", "strict", False),
+                 ("ask", "ask", False), ("yolo", "yolo", False), ("strict", "ask", False), ("strict", "yolo", False),
+                 ("ask", "yolo", False)]
+        for local, base, ignored in cases:
+            with self.subTest(local=local, config=base):
+                self.set_global({"mode": base})
+                self.set_local({"mode": local})
+                mode, source, warning, note = guard.resolve_all(self.env(), str(self.project))
+                self.assertIsNone(warning)
+                if ignored:
+                    self.assertEqual((mode, source), (base, "global"))
+                    self.assertIn(f"says {local}", note)
+                    self.assertIn(f"ccrew mode {local} --local", note)
+                else:
+                    self.assertIsNone(note)
+                    self.assertEqual(mode, local if guard.MODE_RANK[local] < guard.MODE_RANK[base] else base)
+
+    def test_a_looser_mode_for_one_project_lives_in_the_users_config_keyed_by_project_root(self):
+        self.set_global({"mode": "strict", "projects": {self.key(): {"mode": "yolo"}}})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("yolo", "local", None))
+        other = self.root / "work" / "other"
+        other.mkdir(parents=True)
+        self.assertEqual(guard.resolve_mode(self.env(project=other), str(other)), ("strict", "global", None))
+        self.set_global({"projects": {self.key(): {"mode": "ask"}}})  # a file that only holds project entries
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("ask", "local", None))
+        self.assertEqual(guard.resolve_mode(self.env(project=other), str(other)), ("strict", "default", None))
+
+    def test_the_project_entry_comes_first_then_a_stricter_project_file_may_tighten_it(self):
+        self.set_global({"mode": "ask", "projects": {self.key(): {"mode": "yolo"}}})
+        self.set_local({"mode": "yolo"})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project))[:2], ("yolo", "local"))
+        self.set_local({"mode": "strict"})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project))[:2], ("strict", "local"))
+        self.set_local({"mode": "ask"})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project))[:2], ("ask", "local"))
+
+    def test_invalid_project_entries_give_strict_and_a_warning_never_a_looser_mode(self):
+        for projects in ({"X": {"mode": "bogus"}}, {"X": {"mode": 5}}):
+            self.set_global({"mode": "yolo", "projects": {self.key(): projects["X"]}})
+            with self.subTest(projects=projects):
+                self.assert_strict_with_warning(guard.resolve_mode(self.env(), str(self.project)), ("local",))
+        for projects in ([], "x", 5):
+            self.set_global({"mode": "ask", "projects": projects})
+            with self.subTest(projects=projects):
+                self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("ask", "global", None))
+        self.set_global({"mode": "ask", "projects": {self.key(): "yolo"}})
+        self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("ask", "global", None))
+
+    def test_a_decide_only_project_file_is_not_a_mode_and_makes_no_note(self):
+        self.set_global({"mode": "ask"})
+        self.set_local({"decide": {"mode": "ask"}})
+        self.assertEqual(guard.resolve_all(self.env(), str(self.project)), ("ask", "global", None, None))
+
+    def test_the_project_root_is_the_nearest_git_folder_else_the_nearest_claude_folder_else_the_start(self):
+        nested = self.project / "a" / "b"
+        nested.mkdir(parents=True)
+        self.assertEqual(self.key(nested), os.path.realpath(nested))  # no marker anywhere below the temp folder
+        (self.project / ".claude").mkdir()
+        self.assertEqual(self.key(nested), os.path.realpath(self.project))
+        (self.project / "a" / ".git").mkdir()
+        self.assertEqual(self.key(nested), os.path.realpath(self.project / "a"))  # git beats a nearer .claude
+        (self.project / ".git").write_text("gitdir: elsewhere")  # a worktree or submodule file counts too
+        self.assertEqual(self.key(self.project / "a"), os.path.realpath(self.project / "a"))
+        self.assertEqual(self.key(self.project), os.path.realpath(self.project))
+
+    def test_the_users_config_folder_does_not_make_its_parent_a_project(self):
+        (self.root / "home2" / ".claude").mkdir(parents=True)
+        inside = self.root / "home2" / "work"
+        inside.mkdir()
+        env = dict(self.env(project=False), CLAUDE_CONFIG_DIR=str(self.root / "home2" / ".claude"))
+        self.assertEqual(guard.project_key(env, str(inside)), os.path.realpath(inside))
+
+    def test_a_link_and_its_target_are_one_project(self):
+        (self.project / ".git").mkdir()
+        link = self.root / "link"
+        link.symlink_to(self.project)
+        self.assertEqual(self.key(link), self.key(self.project))
+
+    def test_the_deny_reason_names_a_looser_project_file_that_was_ignored(self):
+        self.set_global({"mode": "strict"})
+        self.set_local({"mode": "yolo"})
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf x"}, "cwd": str(self.project)})
+        out, code = guard.run(payload, self.env())
+        reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("says yolo", reason)
+        self.assertIn("ccrew mode yolo --local", reason)
+        self.set_local({"mode": "strict"})
+        out, code = guard.run(payload, self.env())
+        self.assertNotIn("says", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+        out, code = guard.run(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.project)}), self.env())
+        self.assertEqual(out, "")  # a read gets no decision, so no reason carries the note
+
+    def test_a_valid_looser_project_file_does_not_rescue_a_corrupt_global_file(self):
         self.set_local({"mode": "ask"})
         self.set_global("{broken")
+        self.assert_strict_with_warning(guard.resolve_mode(self.env(), str(self.project)), ("global",))
+
+    def test_a_local_file_with_only_decide_settings_leaves_the_mode_to_the_global_file(self):
+        for local in ({"decide": {"mode": "auto"}}, {"decide": {}}, {"decide": {"approvals": []}}, {"decide": "x"}):
+            for glob, expected in ((None, ("strict", "default", None)), ({"mode": "ask"}, ("ask", "global", None)),
+                                   ({"mode": "yolo"}, ("yolo", "global", None))):
+                with self.subTest(local=local, glob=glob):
+                    self.set_local(local)
+                    for path in (self.global_path(),):
+                        if path.exists():
+                            path.unlink()
+                    self.set_global(glob)
+                    self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), expected)
+
+    def test_a_decide_key_never_rescues_an_invalid_or_missing_mode_key(self):
+        for local in ({"mode": "bogus", "decide": {}}, {"mode": None, "decide": {}}, {"mode": "", "decide": {"mode": "auto"}}):
+            with self.subTest(local=local):
+                self.set_local(local)
+                self.set_global({"mode": "yolo"})
+                self.assert_strict_with_warning(guard.resolve_mode(self.env(), str(self.project)), ("local", "default"))
+
+    def test_a_local_file_with_a_mode_and_decide_settings_keeps_its_mode(self):
+        self.set_local({"mode": "ask", "decide": {"mode": "auto", "approvals": []}})
+        self.set_global({"mode": "yolo"})
         self.assertEqual(guard.resolve_mode(self.env(), str(self.project)), ("ask", "local", None))
 
     def test_inputs_are_not_modified(self):
@@ -1663,10 +2241,10 @@ class RunTests(ModeFixture):
                 with self.subTest(mode=mode, stdin=repr(text)[:40]):
                     self.assert_decision(self.call(text), "deny")
 
-    def test_local_beats_global_end_to_end(self):
+    def test_a_project_file_only_tightens_end_to_end(self):
         self.set_local({"mode": "yolo"})
         self.set_global({"mode": "strict"})
-        self.assert_decision(self.call(self.payload("Bash", {"command": "rm -rf x"})), "allow")
+        self.assert_decision(self.call(self.payload("Bash", {"command": "rm -rf x"})), "deny")  # a looser project file is ignored
         self.set_local({"mode": "strict"})
         self.set_global({"mode": "yolo"})
         self.assert_decision(self.call(self.payload("Bash", {"command": "rm -rf x"})), "deny")
@@ -1676,9 +2254,10 @@ class RunTests(ModeFixture):
     def test_walk_up_from_payload_cwd_end_to_end(self):
         deep = self.project / "a" / "b"
         deep.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
+        self.set_global({"mode": "yolo"})
+        self.set_local({"mode": "strict"})
         out = self.call(self.payload("Bash", {"command": "rm -rf x"}, cwd=deep), env=self.env(project=False))
-        self.assert_decision(out, "allow")
+        self.assert_decision(out, "deny")
 
     def test_tamper_protection_end_to_end(self):
         rows_ = [
@@ -1719,9 +2298,10 @@ class RunTests(ModeFixture):
     def test_walk_up_from_project_dir_end_to_end(self):
         sub = self.project / "packages" / "app"
         sub.mkdir(parents=True)
-        self.set_local({"mode": "yolo"})
+        self.set_global({"mode": "yolo"})
+        self.set_local({"mode": "strict"})
         out = self.call(self.payload("Bash", {"command": "rm -rf x"}, cwd=sub), env=self.env(project=sub))
-        self.assert_decision(out, "allow")
+        self.assert_decision(out, "deny")
 
     def test_valid_mode_file_adds_no_additional_context(self):
         self.set_global({"mode": "strict"})
@@ -1778,9 +2358,10 @@ class RunTests(ModeFixture):
                     self.assertEqual(code, 0)
 
     def test_payload_without_cwd_uses_project_dir(self):
-        self.set_local({"mode": "yolo"})
+        self.set_global({"mode": "yolo"})
+        self.set_local({"mode": "strict"})
         text = json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf x"}})
-        self.assert_decision(self.call(text), "allow")
+        self.assert_decision(self.call(text), "deny")
 
 
 if __name__ == "__main__":
@@ -1792,6 +2373,112 @@ if __name__ == "__main__":
 #    reached Claude Code as an auto-approved read in strict mode.
 # ============================================================================
 RANK = {cls: i for i, cls in enumerate(SEVERITY)}
+
+
+class StandingApprovalTests(ModeFixture):
+    """`ccrew decide approve` is the user's alone: the hook denies it in every mode, yolo included."""
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.dict(guard._ENV, {}), mock.patch.object(guard, "_CWD", guard._CWD),
+                        mock.patch.object(guard, "_CURRENT_MODE", guard._CURRENT_MODE)):  # run() sets these globals
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_call(self, tool, tool_input, permission_mode=None):
+        payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": str(self.project)}
+        if permission_mode:
+            payload["permission_mode"] = permission_mode
+        out, code = guard.run(json.dumps(payload), self.env())
+        self.assertEqual(code, 0)
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    def test_every_form_is_denied_in_every_mode_with_a_reason_that_names_the_user_command(self):
+        calls = [("Bash", {"command": 'ccrew decide approve "push after green tests" --global'}),
+                 ("Bash", {"command": "env ccrew decide approve x --local"}),
+                 ("Bash", {"command": f"python3 {self.config}/claude-crew/decide.py approve x --global"}),
+                 ("Bash", {"command": "echo '{}' > ~/.claude/claude-crew/decide.json"}),
+                 ("Write", {"file_path": str(self.config / "claude-crew" / "decide.json"), "content": "{}"}),
+                 ("Edit", {"file_path": str(self.local_path()), "old_string": '"decide": {', "new_string": '"decide": {"mode": "auto",'}),
+                 ("Write", {"file_path": str(self.local_path()), "content": '{"decide": {"approvals": []}}'})]
+        for mode in MODES:
+            self.set_global({"mode": mode})
+            for permission_mode in (None, "bypassPermissions", "acceptEdits", "auto", "dontAsk"):
+                for tool, tool_input in calls:
+                    with self.subTest(mode=mode, permission_mode=permission_mode, tool=tool, call=str(tool_input)[:60]):
+                        inner = self.run_call(tool, tool_input, permission_mode)
+                        self.assertEqual(inner["permissionDecision"], "deny")
+                        self.assertIn("! ccrew decide approve", inner["permissionDecisionReason"])
+
+    def test_editing_the_guard_or_the_decision_files_is_denied_in_yolo_too(self):
+        self.set_global({"mode": "yolo"})
+        folder = self.config / "claude-crew"
+        calls = [("Edit", {"file_path": str(folder / "crew_guard.py"), "old_string": "a", "new_string": "b"}),
+                 ("Write", {"file_path": str(folder / "decide.py"), "content": "x"}),
+                 ("MultiEdit", {"file_path": str(folder / "permissions.json"), "edits": []}),
+                 ("Write", {"file_path": str(folder / "mode.json"), "content": "{}"}),
+                 ("Write", {"file_path": str(self.local_path()), "content": "{}"}),
+                 ("Bash", {"command": f"echo x > {folder}/crew_guard.py"}),
+                 ("Bash", {"command": 'sed -i s/a/b/ "$CLAUDE_CONFIG_DIR/claude-crew/decide.py"'}),
+                 ("Bash", {"command": "echo x > .claude/claude-crew.local.j*"})]
+        for permission_mode in (None, "bypassPermissions", "dontAsk"):
+            for tool, tool_input in calls:
+                with self.subTest(permission_mode=permission_mode, tool=tool, call=str(tool_input)[:70]):
+                    inner = self.run_call(tool, tool_input, permission_mode)
+                    self.assertEqual(inner["permissionDecision"], "deny")
+
+    def test_auto_is_a_loosening_the_guard_denies_in_strict_and_ask_and_allows_in_yolo(self):
+        for mode, expected in (("strict", "deny"), ("ask", "deny"), ("yolo", "allow")):
+            self.set_global({"mode": mode})
+            for command in ("ccrew decide auto --global", "ccrew decide auto --local",
+                            f"python3 {self.config}/claude-crew/decide.py auto --local"):
+                with self.subTest(mode=mode, command=command):
+                    inner = self.run_call("Bash", {"command": command})
+                    self.assertEqual(inner["permissionDecision"], expected)
+
+    def test_a_write_to_an_unresolved_variable_keeps_its_class_in_yolo_unless_the_command_names_the_config(self):
+        self.set_global({"mode": "yolo"})
+        self.assertIn("claude-crew", str(Path(__file__).resolve()))  # the repository folder carries the name: not a reason
+        with mock.patch.object(guard, "_CWD", str(Path(__file__).resolve().parent)):
+            for command in ("rm $f", 'rm "$f"', "touch $f", "kill $pid", "kill -0 $pid", "kill $!", "kill -TERM $(cat run.pid)",
+                            'for f in *.log; do rm "$f"; done', "echo x > $OUT", "cp a $B", "tee $LOG", "rm -f $TMPDIR/*.o",
+                            "mv $a $b", "chmod 644 $f", "truncate -s 0 $f", 'rm -- "$f"', "rm $(ls)", "sed -i s/a/b/ $f"):
+                with self.subTest(command=command):
+                    inner = self.run_call("Bash", {"command": command}, "bypassPermissions")
+                    self.assertEqual(inner["permissionDecision"], "allow")
+                    self.assertNotEqual(guard.classify_bash(command), LOCKED)
+
+    def test_a_write_to_a_variable_is_still_locked_when_the_command_names_the_config_or_runtime(self):
+        self.set_global({"mode": "yolo"})
+        for command in ("rm $HOME/.claude/claude-crew/decide.json", 'f=x; cp $f "$CLAUDE_CONFIG_DIR/claude-crew/mode.json"',
+                        "cp x $d/claude-crew.local.json", 'tee "$CLAUDE_CONFIG_DIR"/claude-crew/x', "echo x > $D/decide.json",
+                        "echo x > $UNKNOWN/crew_guard.py", "rm $d/agent_watch.py", "cp x ~/.claude/claude-crew/*.py",
+                        "echo x > $D/.claude/claude-crew/update.py", "tee $HOME/.claude/claude-crew/$name",
+                        "rm $f ~/.claude/claude-crew/mode.json", "cd ~/.claude/claude-crew; rm $f"):
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+                self.assertEqual(self.run_call("Bash", {"command": command})["permissionDecision"], "deny")
+
+    def test_the_deny_reason_for_a_variable_target_says_to_write_the_value_literally(self):
+        self.set_global({"mode": "strict"})
+        inner = self.run_call("Bash", {"command": "cp .claude-backup/x $D/mode.json"})
+        reason = inner["permissionDecisionReason"]
+        self.assertIn("Write the value literally", reason)
+        self.assertNotIn("only the user can add a standing approval", reason)
+        inner = self.run_call("Bash", {"command": 'ccrew decide approve "x" --global'})  # a plain lock keeps its own reason
+        self.assertIn("only the user can add a standing approval", inner["permissionDecisionReason"])
+        self.assertNotIn("literally", inner["permissionDecisionReason"])
+        inner = self.run_call("Bash", {"command": "echo x > ~/.claude/claude-crew/decide.json"})
+        self.assertIn("only the user can add a standing approval", inner["permissionDecisionReason"])
+
+    def test_the_read_forms_and_the_mode_commands_are_not_blocked_in_yolo_or_strict(self):
+        for mode, expected in (("strict", None), ("ask", None), ("yolo", "allow")):
+            self.set_global({"mode": mode})
+            for command in ("ccrew decide", "ccrew decide status --json", "ccrew decide hook",
+                            "ccrew decide ask --local", "ccrew decide revoke 1 --global", "cat ~/.claude/claude-crew/decide.json"):
+                with self.subTest(mode=mode, command=command):
+                    inner = self.run_call("Bash", {"command": command})
+                    self.assertEqual(inner["permissionDecision"] if inner else None, expected)
 
 
 class AppsecRegressionTests(unittest.TestCase):
@@ -1958,7 +2645,7 @@ class DecidedAfterAppsecTests(unittest.TestCase):
         for command, expected, why in rows:
             with self.subTest(command=command, why=why):
                 self.assertEqual(guard.classify_bash(command), expected)
-        self.assertEqual(guard.classify("Edit", {"file_path": "/p/.claude/claude-crew/notes.md"}), SECRET)  # the guard's folder
+        self.assertEqual(guard.classify("Edit", {"file_path": "/p/.claude/claude-crew/notes.md"}), LOCKED)  # the guard's folder
 
 
 class AppsecRound2Tests(unittest.TestCase):

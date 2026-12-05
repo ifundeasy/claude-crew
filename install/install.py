@@ -24,11 +24,13 @@ import argparse
 import codecs
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -56,26 +58,35 @@ PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the instal
 MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
 GUARD_DIR = "claude-crew"                   # runtime folder in the config dir: the guard hook, ccrew, the CLI catalog
 GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py", "agent_watch.py",
-               "cleanup.py", "progress.py")
+               "cleanup.py", "progress.py", "decide.py")
 UPDATE_MARK = "update.py"                   # identifies the updater's SessionStart hook in settings
-WATCH_MARK = "agent_watch.py"               # identifies the agent watchdog's PostToolUse hook in settings
+DECIDE_MARK = "decide.py"                   # identifies the decision mode's SessionStart hook in settings
+DECIDE_HOOK_TIMEOUT_S = 10
+ASK_GATE_MATCHER = "AskUserQuestion"        # the tool decide.py ask-gate nudges in auto mode
+WATCH_MARK = "agent_watch.py"               # identifies the agent watchdog's PostToolUse and SubagentStop hooks in settings
 WATCH_MATCHER = "Agent|Task"                # the subagent tool (Task is its former name)
 WATCH_HOOK_TIMEOUT_S = 10
 UPDATE_STATE = "update.json"                # <runtime>/update.json: policy, repository, last check, last result
 UPDATE_POLICIES = ("auto", "notify", "off")
 UPDATE_HOOK_TIMEOUT_S = 10
 DEFAULT_UPDATE_REPO = "https://github.com/ifundeasy/claude-crew.git"
+# Skills renamed between releases: old name -> new name. Kept here, not in categories.json, because it is migration
+# history that every later release must still know (a user can update from any earlier one); the table is inert
+# until the source ships the new skill and no longer ships the old one. Never remove an entry.
+RENAMED_SKILLS = {"workspace-cleanup": "ccrew-cleanup", "workspace-progress": "ccrew-progress",
+                  "session-manager": "ccrew-sessions"}
 GUARD_MARK = "crew_guard.py"                # identifies the guard's hook in settings
 LOCAL_MODE_FILE = "claude-crew.local.json"  # project: .claude/claude-crew.local.json, personal and git-ignored
 GLOBAL_MODE_FILE = "mode.json"              # global: <config>/claude-crew/mode.json
 PERMISSION_MODES = ("strict", "ask", "yolo")
+MODE_RANK = {"strict": 0, "ask": 1, "yolo": 2}  # a project folder may only choose a mode stricter than the user's config
 GUARD_TIMEOUT_S = 10
 # v0.2 wrote these as settings rules. crew-guard covers them in every mode, so an update removes them.
 LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(rm -rf *)", "Bash(git push *)")}
 # Catalog groups for local tools (files, text, processes, HTTP clients, claude-crew itself): not listed as resource CLIs.
 NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
                      "service", "sort", "uniq", "tree", "yq", "shell-builtins", "curl", "wget", "httpie",
-                     "ccrew", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py"}
+                     "ccrew", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py", "decide.py"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}
@@ -151,6 +162,20 @@ def get_as(mapping, key, kind, default=None):
     return value if isinstance(value, kind) else default
 
 
+def without_mark(entries: list, mark: str) -> list:
+    """Hook groups with every hook whose command contains `mark` removed; emptied groups go, foreign entries stay."""
+    kept_entries = []
+    for entry in entries:
+        inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
+        if inner is None:
+            kept_entries.append(entry)
+            continue
+        kept = [h for h in inner if not (isinstance(h, dict) and mark in str(h.get("command", "")))]
+        if kept:
+            kept_entries.append(dict(entry, hooks=kept))
+    return kept_entries
+
+
 def local_now() -> datetime.datetime:
     """Now in the device's local time zone, with its UTC offset (standard library; works on Windows)."""
     return datetime.datetime.now().astimezone()
@@ -185,6 +210,32 @@ def safe_rel(rel) -> bool:
     if rel.startswith(("/", "\\")) or PureWindowsPath(rel).drive or PurePosixPath(rel).is_absolute():
         return False
     return ".." not in re.split(r"[\\/]", rel)
+
+
+def inside_without_links(path: Path, base: Path) -> bool:
+    """True when `path` lies below `base` and neither it nor any folder between `base` and it is a symlink, so a removal
+    cannot leave the install (CWE-59). The real path must stay inside the real `base` as well."""
+    try:
+        parts = path.relative_to(base).parts
+    except ValueError:
+        return False
+    current = base
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    real_base = os.path.realpath(base)
+    return os.path.realpath(path).startswith(real_base + os.sep)
+
+
+def config_mode(lay) -> str:
+    """The mode your config sets for every project (mode.json in the global runtime folder), strict when there is none."""
+    data = read_bytes(lay.global_config / GUARD_DIR / GLOBAL_MODE_FILE)
+    try:
+        mode = json.loads(data.decode("utf-8-sig")).get("mode") if data is not None else None
+    except (ValueError, AttributeError):
+        mode = None
+    return mode if mode in PERMISSION_MODES else "strict"
 
 
 def dump_json(value) -> str:
@@ -654,11 +705,24 @@ class Layout:
             return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{UPDATE_MARK}" --hook'
         return f'"{hook_python()}" -I "{self.runtime / UPDATE_MARK}" --hook'
 
+    def decide_command(self, verb: str) -> str:
+        """A decision-mode hook, `hook` (SessionStart: the mode and the standing approvals) or `ask-gate` (PreToolUse on
+        AskUserQuestion); neither ever blocks."""
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{DECIDE_MARK}" {verb}'
+        return f'"{hook_python()}" -I "{self.runtime / DECIDE_MARK}" {verb}'
+
     def watch_command(self) -> str:
         """The PostToolUse hook that reminds the orchestrator to watch its background agents; never blocks."""
         if self.scope == "project":
             return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{WATCH_MARK}" hook'
         return f'"{hook_python()}" -I "{self.runtime / WATCH_MARK}" hook'
+
+    def stop_command(self) -> str:
+        """The SubagentStop hook that holds a subagent back once while its background commands still run; fails open."""
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{WATCH_MARK}" subagent-stop'
+        return f'"{hook_python()}" -I "{self.runtime / WATCH_MARK}" subagent-stop'
 
     def rel(self, path: Path) -> str:
         return path.relative_to(self.base).as_posix()
@@ -817,6 +881,11 @@ def find_block(text: str, begin: str, end: str, path: Path):
     return pattern.search(text)
 
 
+def names_skill(text: str, name: str) -> bool:
+    """True when `name` appears as a whole skill name: not inside a longer name (my-session-manager, session_manager)."""
+    return re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text) is not None
+
+
 def merge_settings(existing, template, prefer_existing: bool, conflicts: list, path=()):
     if isinstance(existing, dict) and isinstance(template, dict):
         out = dict(existing)
@@ -867,6 +936,8 @@ class Planner:
         self.notes = []
         self.blocks = {}  # rel -> hash of the managed block as written
         self.owned = {}  # rel -> hash of a catalog file as written by this installer
+        self.notices = set(get_as(self.prev, "notices", list, []))  # one-time notes already shown (kept in the manifest)
+        self.linked = []  # files of the previous install reached through a symlink: never removed
         self.selected_agents, self.selected_skills = [], []
         self.permissions = getattr(args, "permissions", None) or get_as(self.prev, "permissions", str)
         self.update_state = read_update_state(lay)
@@ -1005,21 +1076,46 @@ class Planner:
         self.add(tgt, (json.dumps(state, indent=2) + "\n").encode("utf-8"), f"auto-update {self.update_policy}")
 
     def plan_mode_file(self) -> None:
-        """The permission mode file, written only for --permissions; the same mode already there is left as it is."""
+        """The permission mode file, written only for --permissions; the same mode already there is left as it is. A
+        project folder may only tighten the mode (a repository can write it): a project install writes
+        claude-crew.local.json only for a mode stricter than your config's, and says what to run otherwise."""
         mode = getattr(self.args, "permissions", None)
+        if self.lay.scope == "project":
+            self.note_ignored_project_mode(mode)
         if not mode:
             return
+        if self.lay.scope == "project" and MODE_RANK[mode] >= MODE_RANK[config_mode(self.lay)]:
+            self.notes.append(f"--permissions {mode}: a project folder can only tighten the mode, so it was not written to "
+                              f"{self.lay.show(self.lay.mode_file)}; run `ccrew mode {mode} --local` to store it for this "
+                              "project in your config.")
+            return
         tgt = self.target(self.lay.mode_file)
+        current = None
         if tgt.data is not None:
             try:
                 current = json.loads(TextFile(tgt.data, tgt.path).text)
             except ValueError:
-                current = None
+                pass
             if isinstance(current, dict) and current.get("mode") == mode:
                 self.actions.append(Action("unchanged", tgt.rel))
                 return
-        body = {"mode": mode, "set_by": "installer", "set_at": local_iso()}
+        body = dict(current) if isinstance(current, dict) else {}  # keeps the local file's `decide` settings
+        body.update(mode=mode, set_by="installer", set_at=local_iso())
         self.add(tgt, (json.dumps(body, indent=2) + "\n").encode("utf-8"), f"permission mode {mode}")
+
+    def note_ignored_project_mode(self, requested) -> None:
+        """Once: a mode in this project's file that is not stricter than your config's is no longer honoured."""
+        data = read_bytes(self.lay.mode_file)
+        try:
+            mode = json.loads(data.decode("utf-8-sig")).get("mode") if data is not None else None
+        except (ValueError, AttributeError):
+            mode = None
+        if mode in PERMISSION_MODES and MODE_RANK[mode] > MODE_RANK[config_mode(self.lay)] and not requested \
+                and "project-mode-ignored" not in self.notices:
+            self.notices.add("project-mode-ignored")
+            self.notes.append(f"project {self.lay.base}: local mode {mode} in the project file is no longer honoured; run "
+                              f"`ccrew mode {mode} --local` to store it in your config.")
+
 
     def plan_claude_md(self, mode: str, values: dict) -> None:
         """CLAUDE.md: the managed block, then a section that belongs to the user."""
@@ -1058,7 +1154,7 @@ class Planner:
         self.add(tgt, dump_json(self.finish_settings(tgt, template)).encode("utf-8"))
 
     def finish_settings(self, tgt: Target, merged: dict) -> dict:
-        """Register the guard, updater, and agent-watch hooks exactly once, keeping every other hook; after a claude-crew
+        """Register the guard, updater, decision-mode, and agent-watch hooks exactly once, keeping every other hook; after a claude-crew
         install, drop the v0.2 rules."""
         out = dict(merged)
         perms = get_as(out, "permissions", dict)
@@ -1081,46 +1177,25 @@ class Planner:
             else:
                 del out["permissions"]
         hooks = dict(get_as(out, "hooks", dict, {}))
-        entries = []
-        for entry in get_as(hooks, "PreToolUse", list, []):
-            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
-            if inner is None:
-                entries.append(entry)
-                continue
-            kept = [h for h in inner if not (isinstance(h, dict) and GUARD_MARK in str(h.get("command", "")))]
-            if kept:
-                entries.append(dict(entry, hooks=kept))
+        entries = without_mark(without_mark(get_as(hooks, "PreToolUse", list, []), GUARD_MARK), DECIDE_MARK)
         entries.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.guard_command(),
                                                    "timeout": GUARD_TIMEOUT_S, "onFailure": "block"}]})
+        entries.append({"matcher": ASK_GATE_MATCHER, "hooks": [{"type": "command", "command": self.lay.decide_command("ask-gate"),
+                                                                "timeout": DECIDE_HOOK_TIMEOUT_S}]})
         hooks["PreToolUse"] = entries
-        starts = []
-        for entry in get_as(hooks, "SessionStart", list, []):
-            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
-            if inner is None:
-                starts.append(entry)
-                continue
-            kept = [h for h in inner if not (isinstance(h, dict) and UPDATE_MARK in str(h.get("command", "")))]
-            if kept:
-                starts.append(dict(entry, hooks=kept))
+        starts = without_mark(without_mark(get_as(hooks, "SessionStart", list, []), UPDATE_MARK), DECIDE_MARK)
         if self.update_policy != "off":
             starts.append({"matcher": "startup|resume", "hooks": [{"type": "command", "command": self.lay.update_command(),
                                                                    "timeout": UPDATE_HOOK_TIMEOUT_S}]})
-        if starts:
-            hooks["SessionStart"] = starts
-        else:
-            hooks.pop("SessionStart", None)
-        posts = []
-        for entry in get_as(hooks, "PostToolUse", list, []):
-            inner = get_as(entry, "hooks", list) if isinstance(entry, dict) else None
-            if inner is None:
-                posts.append(entry)
-                continue
-            kept = [h for h in inner if not (isinstance(h, dict) and WATCH_MARK in str(h.get("command", "")))]
-            if kept:
-                posts.append(dict(entry, hooks=kept))
+        starts.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.decide_command("hook"),
+                                                  "timeout": DECIDE_HOOK_TIMEOUT_S}]})
+        hooks["SessionStart"] = starts
+        posts = without_mark(get_as(hooks, "PostToolUse", list, []), WATCH_MARK)
         posts.append({"matcher": WATCH_MATCHER, "hooks": [{"type": "command", "command": self.lay.watch_command(),
                                                            "timeout": WATCH_HOOK_TIMEOUT_S}]})
         hooks["PostToolUse"] = posts
+        hooks["SubagentStop"] = without_mark(get_as(hooks, "SubagentStop", list, []), WATCH_MARK) + [
+            {"hooks": [{"type": "command", "command": self.lay.stop_command(), "timeout": WATCH_HOOK_TIMEOUT_S}]}]
         out["hooks"] = hooks
         return out
 
@@ -1186,8 +1261,15 @@ class Planner:
         skills = self.src.skill_closure(agents) if profile == "full" else []
         self.selected_agents, self.selected_skills = agents, skills
         units = self.catalog_units(agents, skills)
+        renames = self.active_renames()
+        renamed = self.plan_renamed_skills(renames, prev_files)
         selected = self.plan_units(units, prev_files)
-        self.plan_leftovers(mode, profile, {name for name, _ in units}, selected, prev_files)
+        self.plan_leftovers(mode, profile, {name for name, _ in units}, selected | renamed, prev_files)
+        self.plan_rename_mentions(renames, mode)
+        if self.linked:
+            shown = ", ".join(sorted(set(self.linked))[:3]) + ("" if len(set(self.linked)) <= 3 else " and more")
+            self.notes.append(f"{len(set(self.linked))} file(s) of the previous install are reached through a symlink and were "
+                              f"left alone: {shown}.")
 
     def catalog_units(self, agents, skills) -> list:
         """(unit name, [(destination, desired bytes)]) for every selected agent and skill."""
@@ -1233,6 +1315,91 @@ class Planner:
                 self.owned[t.rel] = sha256(desired)
         return selected
 
+    def active_renames(self) -> dict:
+        """{old: new} for the renames in RENAMED_SKILLS this source carries out: it ships the new skill, not the old."""
+        names = set(self.src.skill_names)
+        return {old: new for old, new in RENAMED_SKILLS.items() if new in names and old not in names}
+
+    # Complexity: O(F) time and space for the F files in the previous manifest; each is read and hashed once.
+    def plan_renamed_skills(self, renames: dict, prev_files: dict) -> set:
+        """Files of a skill renamed in this release, in any mode: removed when the user never edited the skill, else the
+        whole old skill is kept (a note says so) and stays in the manifest, so every run repeats the note until the
+        user's copy is gone and the next run removes the rest. Only when the new skill is selected: otherwise the
+        old one is an ordinary leftover. Returns the files handled here."""
+        found = {}
+        for rel, digest in sorted(prev_files.items()):
+            unit = self.lay.unit_of(rel) if safe_rel(rel) else None
+            old = unit[len("skill "):] if unit and unit.startswith("skill ") else None
+            path = self.lay.base / rel
+            if old not in renames or renames[old] not in self.selected_skills:
+                continue
+            if not inside_without_links(path, self.lay.base):
+                self.linked.append(rel)
+                continue
+            current = read_bytes(path)
+            if current is not None:
+                found.setdefault(old, []).append((rel, digest, path, sha256(current) == digest))
+        for old, files in sorted(found.items()):
+            new = renames[old]
+            edited = [rel for rel, _, _, untouched in files if not untouched]
+            for rel, digest, path, untouched in files:
+                if not edited:
+                    self.actions.append(Action("remove", rel, note=f"renamed to {new}", dest=path, unit=f"skill {old}"))
+                    continue
+                self.owned[rel] = digest
+                if not untouched:  # reported like any kept file, so `ccrew update` names it in its result
+                    self.actions.append(Action("conflict", rel, note=f"renamed to {new}; your edited copy was kept",
+                                               dest=path, unit=f"skill {old}"))
+            if edited:
+                shown = ", ".join(edited[:3]) + ("" if len(edited) <= 3 else f" and {len(edited) - 3} more")
+                self.notes.append(f"skill {old} was renamed to {new}; your edited copy at {shown} was kept; "
+                                  "move your changes and delete it.")
+        return {rel for files in found.values() for rel, _, _, _ in files}
+
+    def plan_rename_mentions(self, renames: dict, mode: str) -> None:
+        """Note, never edit, the user's own text that still names a renamed skill: CLAUDE.md and CLAUDE.local.md outside
+        the claude-crew block (CLAUDE.md is skipped in replace mode, which replaces it), and the permission rules of the
+        settings files. Files the installer owns (agents, skills, templates) are not scanned."""
+        if not renames:
+            return
+        documents = [self.lay.claude_local] + ([] if mode == "replace" else [self.lay.claude_md])
+        for path in documents:
+            outside = self.text_outside_block(path) if path is not None else None
+            for old, new in sorted(renames.items()):
+                if outside is not None and names_skill(outside, old):
+                    self.notes.append(f"{self.lay.show(path)}: your text outside the claude-crew block still names the "
+                                      f"skill {old}, renamed to {new}; update it yourself (your text is never edited).")
+        for path in (self.lay.settings, self.lay.settings_local):
+            rules = self.permission_rules(path) if path is not None else []
+            for old, new in sorted(renames.items()):
+                hits = [rule for rule in rules if names_skill(rule, old)]
+                if hits:
+                    self.notes.append(f"{self.lay.show(path)}: the permission rule {', '.join(hits[:3])} still names the "
+                                      f"skill {old}, renamed to {new}; update it yourself (your rules are never edited).")
+
+    def text_outside_block(self, path: Path):
+        """The text of a user file without the claude-crew block, or None when it is missing or cannot be read."""
+        data = read_bytes(path)
+        if data is None:
+            return None
+        try:
+            text = TextFile(data, path).text
+            match = find_block(text, BEGIN_MD, END_MD, path)
+        except SetupError:
+            return None  # the plan reports unreadable text and broken markers itself
+        return text if match is None else text[:match.start()] + text[match.end():]
+
+    def permission_rules(self, path: Path) -> list:
+        """The permission rules (strings of allow, ask, deny) in a settings file; none when it is missing or invalid."""
+        data = read_bytes(path)
+        try:
+            settings = json.loads(TextFile(data, path).text) if data is not None else None
+        except (ValueError, SetupError):
+            return []
+        permissions = get_as(settings, "permissions", dict, {})
+        return [rule for kind in ("allow", "ask", "deny") for rule in get_as(permissions, kind, list, [])
+                if isinstance(rule, str)]
+
     def plan_leftovers(self, mode: str, profile: str, unit_names: set, selected: set, prev_files: dict) -> None:
         """Files this installer placed earlier that no selected unit includes any more."""
         remaining = set()
@@ -1240,8 +1407,9 @@ class Planner:
             if rel in selected or not safe_rel(rel):
                 continue
             path = self.lay.base / rel
-            if path.is_symlink():
-                continue  # the installer never writes symlinks: not its file
+            if not inside_without_links(path, self.lay.base):
+                self.linked.append(rel)  # reached through a symlink: not the installer's file, never removed
+                continue
             cur = read_bytes(path)
             if cur is None:
                 continue
@@ -1277,6 +1445,8 @@ class Planner:
             "blocks": dict(sorted(self.blocks.items())),
             "files": dict(sorted(self.owned.items())),
         }
+        if self.notices:
+            manifest["notices"] = sorted(self.notices)
         tgt = self.target(self.lay.manifest)
         if tgt.data is not None and {k: v for k, v in self.prev.items() if k != "installed_at"} == manifest:
             self.actions.append(Action("unchanged", tgt.rel))
@@ -1808,6 +1978,9 @@ def resolve_update_repo(args, src, state) -> str:
 def permission_summary(args, lay: Layout) -> dict:
     """The mode this install leaves in effect for its scope, and the file that holds it."""
     mode, source = getattr(args, "permissions", None), "set now"
+    if lay.scope == "project" and mode and MODE_RANK[mode] >= MODE_RANK[config_mode(lay)]:
+        return {"mode": config_mode(lay), "source": f"unchanged: a project folder can only tighten, so {mode} is not "
+                "written (run `ccrew mode %s --local`)" % mode, "file": str(lay.mode_file), "hook": lay.guard_command()}
     if not mode:
         data = read_bytes(lay.mode_file)
         try:
@@ -1816,6 +1989,8 @@ def permission_summary(args, lay: Layout) -> dict:
             mode = None
         source = "kept" if mode in PERMISSION_MODES else ("inherits the global mode, else strict" if lay.scope == "project" else "default")
         mode = mode if mode in PERMISSION_MODES else "strict"
+        if lay.scope == "project" and source == "kept" and MODE_RANK[mode] > MODE_RANK[config_mode(lay)]:
+            mode, source = config_mode(lay), "the project file is looser than your config and is ignored"
     return {"mode": mode, "source": source, "file": str(lay.mode_file), "hook": lay.guard_command()}
 
 
@@ -1916,11 +2091,69 @@ def run_install(args, src: Source, state: dict) -> int:
     if not args.dry_run:
         created = [lay.rel(lay.config)] if lock.created_config and lay.config != lay.base else []
         state["backup"] = apply(lay, planner.actions, local_stamp(), created)
+    watcher = lay.rel(lay.runtime / "agent_watch.py")
+    planner.notes.extend(post_apply_notes(src, lay, args.dry_run, any(
+        a.rel == watcher and a.kind in ("create", "update") for a in planner.actions)))
     run = {"mode": mode, "profile": profile, "categories": categories, "agent_teams": agent_teams,
            "previous": previous_choices(prev), "machine": machine, "checked": checked}
     payload, lines = install_report(args, src, lay, planner, run, state["backup"])
     emit(args, payload, lines)
     return EXIT_OK
+
+
+def load_watch_module(path: Path):
+    """The agent watchdog of the source being installed, loaded only for its read-only process-table helpers."""
+    name = "claude_crew_agent_watch_source"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses resolve their annotations through sys.modules
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return module
+
+
+def post_apply_notes(src: Source, lay: Layout, dry_run: bool, refreshed: bool, watch=None, kill=None) -> list:
+    """Notes about agent watchdogs after an install. A running `wait` keeps the code it started with, so when this run
+    wrote agent_watch.py (`refreshed`) the watchers of THIS install (exactly `python [-flags] <runtime>/agent_watch.py
+    wait ...`, same user, nothing else) get SIGTERM and the orchestrator of their session restarts them; a dry run only
+    lists them. Background shells that look stuck in this user's sessions are counted and never stopped. Hygiene: where
+    the process table is unavailable, or on any error, there is simply no note."""
+    kill = kill or os.kill
+    try:
+        watch = watch or load_watch_module(src.root / "install" / "guard" / "agent_watch.py")
+        procs = watch.read_procs()
+        if not procs:
+            return []
+        script = lay.runtime / "agent_watch.py"
+        scripts = {str(script), str(script.resolve())}
+        stale = watch.stale_watchers(procs, scripts, watch.locate_claude(procs)[1]) if refreshed else []
+        notes = []
+        if stale and dry_run:
+            notes.append(f"Would stop {len(stale)} agent watchdog(s) that run the old code (pids "
+                         f"{', '.join(str(p.pid) for p in stale)}); the orchestrator of each session restarts it.")
+        elif stale:
+            stopped = 0
+            fresh = watch.read_procs() or []  # right before the signal: a pid that now belongs to another process is skipped
+            again = watch.stale_watchers(fresh, scripts, watch.locate_claude(fresh)[1])
+            for proc in (p for p in stale if any(watch.same_process(p, q) for q in again)):
+                try:
+                    kill(proc.pid, signal.SIGTERM)
+                    stopped += 1
+                except OSError:
+                    pass
+            notes.append(f"Stopped {stopped} agent watchdog(s) that ran the old code; the orchestrator of each session "
+                         f"restarts it.")
+        stuck = watch.stuck_shells(lay.global_config, procs)
+        if stuck:
+            oldest = max(s.age_min for _, s in stuck)
+            notes.append(f"{len(stuck)} background shell(s) look stuck in {len({sid for sid, _ in stuck})} session(s) "
+                         f"(oldest {oldest:g} min); run `agent_watch.py status` and `agent_watch.py reap` in each "
+                         f"session to stop them. The installer never stops them.")
+        return notes
+    except Exception:  # noqa: BLE001  nothing here may fail an install
+        return []
 
 
 def list_categories(args, src: Source) -> int:

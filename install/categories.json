@@ -96,8 +96,11 @@
   "always_skills": [
     "operating-principles",
     "orchestration",
-    "session-manager",
-    "workspace-cleanup",
-    "workspace-progress"
+    "ccrew-cleanup",
+    "ccrew-decide",
+    "ccrew-progress",
+    "ccrew-sessions",
+    "ccrew-status",
+    "ccrew-update"
   ]
 }

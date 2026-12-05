@@ -12,7 +12,8 @@ Only release tags `vMAJOR.MINOR.PATCH` count; pre-releases, junk tags, and branc
 this file, in `update.json` (policy, repository, last check, last result); `update.lock` is the single-run lock
 and `update.log` the output of the last background runs. Nothing here deletes a file. The update itself is the
 installer of the downloaded release (`install.py --mode combine`), which verifies SHA256SUMS, backs up first, and keeps
-files the user changed. Standard library only; Python 3.8+.
+files the user changed. The installer's notes (the first 5, sanitized; the rest as a count) are kept in the result and
+shown by `now` and the SessionStart report. Standard library only; Python 3.8+.
 """
 from __future__ import annotations
 
@@ -38,6 +39,8 @@ INSTALL_TIMEOUT_S = 600
 LOG_MAX_BYTES = 256 * 1024
 MESSAGE_MAX_CHARS = 400
 MAX_NAMES = 5
+MAX_NOTES = 5            # installer notes kept and shown; the rest count as "+M more"
+NOTE_MAX_CHARS = 300
 EXIT_INTEGRITY = 4  # install.py: the source failed its SHA256SUMS check
 REPORTED = ("updated", "available", "failed")  # results the SessionStart hook tells the user about, once
 QUIET = ("current", "unreachable", "skipped")  # results that never replace an unreported one
@@ -140,6 +143,36 @@ def one_line(text, limit: int = MESSAGE_MAX_CHARS) -> str:
     """Printable single line, whitespace collapsed, cut at `limit` characters. O(len(text))."""
     clean = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(text)).strip()
     return clean if len(clean) <= limit else clean[:limit - 1] + "…"
+
+
+def clean_notes(raw) -> tuple:
+    """(the first MAX_NOTES non-empty string notes as single printable lines, how many more there were).
+
+    `raw` is the installer's notes list, or whatever a state file holds. O(N) time for N notes, O(1) space kept."""
+    if not isinstance(raw, list):
+        return [], 0
+    notes = [one_line(n, NOTE_MAX_CHARS) for n in raw if isinstance(n, str) and n.strip()]
+    return notes[:MAX_NOTES], max(0, len(notes) - MAX_NOTES)
+
+
+def stored_notes(result: dict) -> tuple:
+    """(notes, more) of a stored result, re-sanitized: update.json is a plain file anyone may have edited."""
+    notes, more = clean_notes(result.get("notes"))
+    extra = result.get("notes_more")
+    return notes, more + (extra if isinstance(extra, int) and not isinstance(extra, bool) and extra > 0 else 0)
+
+
+def notes_summary(result: dict, budget: int) -> str:
+    """The notes as one line of at most `budget` characters: whole notes while they fit, then "+M more"."""
+    notes, more = stored_notes(result)
+    shown, used = [], 0
+    for note in notes:
+        if used + len(note) + 3 > budget:
+            break
+        shown.append(note)
+        used += len(note) + 3
+    left = more + len(notes) - len(shown)
+    return " | ".join(shown + ([f"+{left} more"] if left else []))
 
 
 def new_state() -> dict:
@@ -276,7 +309,9 @@ def run_installer(runtime: Path, scope: str, clone: Path) -> dict:
         actions = payload.get("actions") if isinstance(payload.get("actions"), list) else []
         counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
         kept = [a["path"] for a in actions if isinstance(a, dict) and a.get("kind") == "conflict" and isinstance(a.get("path"), str)]
-        return dict(extra, status="updated", counts=counts, conflicts=kept, version=str(payload.get("version", "")))
+        notes, more = clean_notes(payload.get("notes"))
+        return dict(extra, status="updated", counts=counts, conflicts=kept, version=str(payload.get("version", "")),
+                    notes=notes, notes_more=more)
     if payload is None:
         return dict(extra, status="failed", error=f"installer exited {proc.returncode} with output that is not JSON; run `ccrew status` and check the backup")
     return dict(extra, status="failed", error=f"installer exited {proc.returncode}: {one_line(payload.get('error', 'no error given'))}")
@@ -352,7 +387,9 @@ def hook_message(result: dict):
         if kept:
             more = f" and {len(kept) - MAX_NAMES} more" if len(kept) > MAX_NAMES else ""
             text += f"; {len(kept)} file{'' if len(kept) == 1 else 's'} kept because you changed them: {', '.join(kept[:MAX_NAMES])}{more}"
-        text += ". Restart running sessions to load it."
+        tail = ". Restart running sessions to load it."
+        notes = notes_summary(result, MESSAGE_MAX_CHARS - len(text) - len(tail) - len("; notes: "))
+        text += (f"; notes: {notes}" if notes else "") + tail
     elif status == "available":
         text = f"claude-crew {new} is available (installed {old}); run: ccrew update"
     elif status == "failed":
@@ -371,6 +408,8 @@ def describe(result: dict) -> str:
         kept = result.get("conflicts") or []
         if kept:
             lines.append(f"Kept {len(kept)} file(s) you changed: " + ", ".join(str(p) for p in kept))
+        notes, more = stored_notes(result)
+        lines += [f"Note: {note}" for note in notes] + ([f"+{more} more"] if more else [])
         for key, label in (("backup", "Backup"), ("restore", "Restore")):
             if result.get(key):
                 lines.append(f"{label}: {result[key]}")

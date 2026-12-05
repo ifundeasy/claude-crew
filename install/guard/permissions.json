@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "crew-guard catalog. Each rule is [class, verb phrase, optional conditions]. A phrase is space-separated words (globs allowed; empty = the program itself). Conditions are any-of: '-x' or '--long' flags (globs allowed), 'arg:<glob>' for a positional word after the phrase, 'opt:<flag>[,<flag>]=<glob>' for a flag value, 'nopos' when no positional word follows the phrase. 'unknown_verb' is the class when no rule matches. Classes: read, unknown, change, destroy, secret, sql.",
+ "about": "crew-guard catalog. Each rule is [class, verb phrase, optional conditions]. A phrase is space-separated words (globs allowed; empty = the program itself). Conditions are any-of: '-x' or '--long' flags (globs allowed), 'arg:<glob>' for a positional word after the phrase, 'opt:<flag>[,<flag>]=<glob>' for a flag value, 'nopos' when no positional word follows the phrase. A flag condition written '=-x' matches that exact token only (never a letter inside a word such as -KILL). 'unknown_verb' is the class when no rule matches. Classes: read, unknown, change, destroy, secret, sql.",
  "clis": {
   "git": {
    "programs": [
@@ -4842,6 +4842,23 @@
     ]
    ]
   },
+  "rg": {
+   "about": "ripgrep reads, but --pre and --hostname-bin run a program; literal flags so shell globs are resolved",
+   "programs": [
+    "rg"
+   ],
+   "unknown_verb": "read",
+   "rules": [
+    [
+     "destroy",
+     "",
+     [
+      "--pre",
+      "--hostname-bin"
+     ]
+    ]
+   ]
+  },
   "sed": {
    "programs": [
     "sed"
@@ -4891,9 +4908,9 @@
      "read",
      "",
      [
-      "-l",
-      "-L",
-      "--list"
+      "=-l",
+      "=-L",
+      "=--list"
      ]
     ]
    ]
@@ -4921,7 +4938,6 @@
     "grep",
     "egrep",
     "fgrep",
-    "rg",
     "ag",
     "jq",
     "awk",
@@ -5142,6 +5158,18 @@
     [
      "read",
      "progress"
+    ],
+    [
+     "read",
+     "decide"
+    ],
+    [
+     "secret",
+     "decide auto"
+    ],
+    [
+     "locked",
+     "decide approve"
     ]
    ],
    "verb_at_start": true
@@ -5469,6 +5497,22 @@
     ],
     [
      "read",
+     "subagent-stop"
+    ],
+    [
+     "read",
+     "reap"
+    ],
+    [
+     "change",
+     "reap",
+     [
+      "--apply",
+      "--a*"
+     ]
+    ],
+    [
+     "read",
      "",
      [
       "--help",
@@ -5516,6 +5560,52 @@
     [
      "read",
      ""
+    ]
+   ]
+  },
+  "decide.py": {
+   "programs": [
+    "decide.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h",
+      "--json"
+     ]
+    ],
+    [
+     "read",
+     "status"
+    ],
+    [
+     "read",
+     "hook"
+    ],
+    [
+     "read",
+     "ask-gate"
+    ],
+    [
+     "read",
+     "ask"
+    ],
+    [
+     "read",
+     "revoke"
+    ],
+    [
+     "locked",
+     "approve"
+    ],
+    [
+     "secret",
+     "auto"
     ]
    ]
   }

@@ -1,11 +1,12 @@
 ---
-name: session-manager
+name: ccrew-sessions
 description: Move or delete Claude Code sessions between project folders with a backup and restore. Use when the user wants sessions listed in another folder, or old sessions removed. Stops a live session first; never the one running the command.
 ---
 
-# Session manager
+# ccrew sessions
 
 ## Rules
+- No runtime (neither `ccrew` on PATH nor a `sessions.py` listed under CLI; a plugin-only load has none): say so and point to the Install section of the claude-crew `README.md` (one prompt that runs `SETUP.md`). Do not emulate the tool by hand.
 - Folders are required input: a source folder, and for a move a target folder. Never guess or default them (not the working directory, not "the other project"); ask.
 - Session ids come only from `list` output. Never invent, shorten, or pattern-match an id.
 - Always run the command with `--dry-run` first and show the plan. Apply only after the user answers an explicit yes to that plan. A request to move or delete is not that yes.
@@ -29,10 +30,10 @@ Use the first path that exists: `.claude/claude-crew/sessions.py` (project insta
 | Delete sessions | `python3 <cli> delete <id> [<id> ...] --from <folder> [--dry-run]` |
 | Undo from a backup | `python3 <cli> restore <backup.tar.gz> [--dry-run]` |
 
-Exit codes: 0 ok, 2 usage, 3 refused (the session running the command, a live session that did not stop or cannot be verified, already in the target), 4 not found, 5 I/O error (rolled back).
+Exit codes: 0 ok, 2 usage, 3 refused (the session running the command, a live session that did not stop or cannot be verified, files already present in the target), 4 not found, 5 I/O error (rolled back).
 
 ## Procedure
-1. **Parse the request.** Examples: "pindahkan sesi a,b,c dari folder x ke y", "move sessions a,b from X to Y", "delete session z in X". Extract the action, source folder, target folder (move only), and session ids. Expand `~` and relative paths to absolute paths.
+1. **Parse the request.** Examples: "move sessions a,b from X to Y", "move all sessions from X to Y", "delete session z in X". Extract the action, source folder, target folder (move only), and session ids. Expand `~` and relative paths to absolute paths.
 2. **Ask for what is missing**, in one AskUserQuestion call where possible:
    - Missing source or target folder: ask for the path (options: folders the user named earlier in the conversation, plus "Other"). Never pick one yourself.
    - Missing session ids: run `list --dir <source>` and ask a multi-select question. Give up to 4 options per question, most recent first: label = id prefix and title; description = last activity and first prompt. "Other" lets the user type ids or ask for older sessions; with more than 4 sessions, ask again for the next 4 until the user is done.

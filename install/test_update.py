@@ -44,6 +44,13 @@ print(json.dumps({"version": "0.3.0", "counts": {"create": 2, "update": 3}, "bac
                   "actions": [{"kind": "conflict", "path": ".claude/agents/x.md", "note": ""},
                               {"kind": "update", "path": "CLAUDE.md", "note": ""}]}))
 '''
+FAKE_NOTES = '''
+import json
+notes = ["skill session-manager was renamed to ccrew-sessions; your edited copy at skills/session-manager/SKILL.md was kept; "
+         "move your changes and delete it.", "two\\nlines\\x1b[31m and\\tcontrol", 5, None, "", "   ", ["nested"], {"a": 1},
+         "n3", "n4", "n5", "n6", "n7", "x" * 1000]
+print(json.dumps({"version": "0.3.0", "counts": {"update": 1}, "actions": [], "notes": notes}))
+'''
 FAKE_INTEGRITY = '''
 import json, sys
 print(json.dumps({"error": "integrity check failed for agents/x.md", "exit_code": 4}))
@@ -312,6 +319,51 @@ class HookTests(Base):
         self.assertIn("f4.md and 3 more", many)
         self.assertNotIn("f5.md", many)
 
+    def test_notes_follow_the_kept_files_and_the_restart_sentence_stays(self):
+        notes = ["skill a was renamed to b; your edited copy at x was kept; move your changes and delete it.", "second note"]
+        message = update.hook_message({"status": "updated", "from": "0.2.2", "to": "0.3.0", "conflicts": ["a.md"], "notes": notes})
+        self.assertEqual(message, "claude-crew updated 0.2.2 → 0.3.0; 1 file kept because you changed them: a.md; notes: "
+                                  + " | ".join(notes) + ". Restart running sessions to load it.")
+
+    def test_notes_that_do_not_fit_become_a_count(self):
+        long = "n" * 300
+        names = [f"{i}" * 60 + ".md" for i in range(3)]  # kept files that use up most of the line
+        cases = [
+            ([long, long], [], 0, f"{long} | +1 more"), (["short", long, long], [], 0, f"short | {long} | +1 more"),
+            (["short"], [], 4, "short | +4 more"), ([], [], 3, "+3 more"), ([], [], 0, None),
+            ([long, "short"], names, 0, "+2 more"),
+        ]
+        for notes, conflicts, more, expect in cases:
+            with self.subTest(notes=len(notes), conflicts=len(conflicts), more=more):
+                message = update.hook_message({"status": "updated", "from": "a", "to": "b", "conflicts": conflicts,
+                                               "notes": notes, "notes_more": more})
+                self.assertLessEqual(len(message), update.MESSAGE_MAX_CHARS)
+                self.assertTrue(message.endswith(". Restart running sessions to load it."))
+                if expect:
+                    self.assertIn(f"; notes: {expect}. Restart", message)
+                else:
+                    self.assertNotIn("notes:", message)
+
+    def test_notes_are_not_shown_for_other_results_and_never_break_the_message(self):
+        for result in ({"status": "available", "to": "b", "notes": ["x"]}, {"status": "failed", "to": "b", "notes": ["x"]}):
+            self.assertNotIn("notes", update.hook_message(result))
+        junk = ["notes", "str", 5, None, {"a": 1}, [None], ["ok\nline", 3, ""]]
+        for value in junk:
+            for more in (None, "3", -4, True, 1.5, [], 10 ** 12):
+                with self.subTest(notes=value, more=more):
+                    message = update.hook_message({"status": "updated", "from": "a", "to": "b", "notes": value, "notes_more": more})
+                    self.assertNotIn("\n", message)
+                    self.assertLessEqual(len(message), update.MESSAGE_MAX_CHARS)
+
+    def test_the_summary_shows_each_note_and_the_hidden_count(self):
+        text = update.describe({"status": "updated", "from": "0.2.2", "to": "0.3.0", "counts": {"update": 1},
+                                "notes": ["first", "sec\x1bond\nline"], "notes_more": 3})
+        lines = text.splitlines()
+        self.assertEqual(lines[1:4], ["Note: first", "Note: sec ond line", "+3 more"])
+        quiet = update.describe({"status": "updated", "from": "0.2.2", "to": "0.3.0", "counts": {"update": 1}})
+        self.assertNotIn("Note:", quiet)
+        self.assertNotIn("more", quiet)
+
     def test_message_is_one_short_line_whatever_the_state_holds(self):
         evil = {"status": "failed", "to": "0.3.0", "error": "line one\nline two\r\n" + "x" * 2000}
         message = update.hook_message(evil)
@@ -419,6 +471,26 @@ class ApplyTests(Base):
         self.assertFalse(recorded["last_result"]["reported"])
         self.assertEqual(recorded["policy"], "auto")
         self.assertEqual(run_git("-C", str(self.clone_dir()), "rev-parse", "HEAD"), remote.c2)
+
+    def test_installer_notes_are_kept_sanitized_and_capped(self):
+        runtime = self.make_install(Remote(self.tmp, installer=FAKE_NOTES).url)
+        result = self.apply(runtime)
+        self.assertEqual(result["status"], "updated")
+        self.assertEqual(len(result["notes"]), update.MAX_NOTES)
+        self.assertEqual(result["notes"][0].split(";")[0], "skill session-manager was renamed to ccrew-sessions")
+        self.assertEqual(result["notes"][1], "two lines [31m and control")
+        self.assertEqual(result["notes_more"], 3)  # 8 usable notes (the rest are not strings or are blank): n6, n7, the long one
+        for note in result["notes"]:
+            self.assertEqual(note, update.one_line(note, update.NOTE_MAX_CHARS))
+        self.assertEqual(self.state()["last_result"]["notes"], result["notes"])
+
+    def test_no_notes_from_the_installer_means_an_empty_list(self):
+        result = self.apply(self.make_install(Remote(self.tmp, installer=FAKE_OK).url))
+        self.assertEqual((result["notes"], result["notes_more"]), ([], 0))
+
+    def test_notes_do_not_change_the_other_fields(self):
+        result = self.apply(self.make_install(Remote(self.tmp, installer=FAKE_NOTES).url))
+        self.assertEqual((result["counts"], result["conflicts"], result["to"]), ({"update": 1}, [], "0.3.0"))
 
     def test_global_update_passes_the_config_dir_and_no_target(self):
         runtime = self.make_install(Remote(self.tmp, installer=FAKE_OK).url, scope="global")
@@ -639,6 +711,15 @@ class CliTests(Base):
         self.assertIn("Updated claude-crew 0.2.2 → 0.3.0", out.stdout)
         self.assertIn("Kept 1 file(s) you changed: .claude/agents/x.md", out.stdout)
         self.assertIn("Restore: python3 install.py --restore /backups/b1", out.stdout)
+
+    def test_now_prints_the_installers_notes(self):
+        runtime = self.make_install(Remote(self.tmp, installer=FAKE_NOTES).url, policy="off")
+        out = self.run_cli(runtime, "now")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len([line for line in out.stdout.splitlines() if line.startswith("Note: ")]), update.MAX_NOTES)
+        self.assertIn("Note: skill session-manager was renamed to ccrew-sessions;", out.stdout)
+        self.assertIn("+3 more", out.stdout)
+        self.assertNotIn("\x1b", out.stdout)
 
     def test_now_check_and_failure_exit_codes(self):
         runtime = self.make_install(Remote(self.tmp, installer=FAKE_OK).url)

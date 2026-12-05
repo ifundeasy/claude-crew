@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,10 +35,19 @@ POSIX = os.name == "posix"
 IS_ROOT = POSIX and os.geteuid() == 0
 PLACEHOLDERS = ("{{MEASURED_AT}}", "{{CPU_CORES}}", "{{RAM_GB}}", "{{MAX_AGENTS}}", "{{MAX_HEAVY_JOBS}}")
 REAL_MEASURE = install.measure_machine  # captured before any test patches it
+REAL_POST_APPLY_NOTES = install.post_apply_notes  # likewise: Base keeps tests off the real process table
 SOURCE = SCRATCH / f"source-{os.getpid()}"
 CATALOG_PARTS = ("agents", "skills", "templates", "install", ".claude-plugin")
 PLUS7 = datetime.datetime(2026, 11, 28, 2, 30, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=7)))     # UTC 2026-11-27
 MINUS5 = datetime.datetime(2026, 11, 27, 21, 15, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=-5)))  # UTC 2026-11-28
+
+
+def clean_env(**extra) -> dict:
+    """The environment for a subprocess that runs a claude-crew script: never the real config, project, or cache folders,
+    so a developer's own ~/.claude (CLAUDE_CONFIG_DIR) is never written by a test."""
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR", "CLAUDE_CREW_CACHE")}
+    env.update(extra)
+    return env
 
 
 def setUpModule():
@@ -128,6 +138,9 @@ class Base(unittest.TestCase):
         patcher = mock.patch.object(install, "measure_machine", return_value=(8, 16))
         self.measure = patcher.start()
         self.addCleanup(patcher.stop)
+        notes = mock.patch.object(install, "post_apply_notes", return_value=[])
+        notes.start()
+        self.addCleanup(notes.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1142,8 +1155,8 @@ class Guard(Base):
     def test_project_install_registers_the_guard_once_with_fail_closed(self):
         code, out = self.run_cli("--profile", "minimal")
         self.assertEqual(code, 0)
-        entries = self.settings()["hooks"]["PreToolUse"]
-        self.assertEqual(len(entries), 1)
+        entries = [e for e in self.settings()["hooks"]["PreToolUse"] if "crew_guard.py" in e["hooks"][0]["command"]]
+        self.assertEqual(len(entries), 1)  # the decision mode's AskUserQuestion hook is a second, separate entry
         self.assertEqual(entries[0]["matcher"], "*")
         hook = entries[0]["hooks"][0]
         self.assertEqual(hook, {"type": "command", "command": 'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/crew_guard.py"',
@@ -1173,12 +1186,17 @@ class Guard(Base):
         self.assertEqual(code, 0)
         hooks = self.settings()["hooks"]
         self.assertEqual(hooks["PreToolUse"][0], {"matcher": "Bash", "hooks": [mine]})
-        self.assertEqual(len(hooks["PreToolUse"]), 2)  # the empty Edit group is gone, the new guard is added once
+        self.assertEqual(len(hooks["PreToolUse"]), 3)  # the empty Edit group is gone; the guard and the ask gate are added once
         self.assertEqual(len(guard_entries(self.settings())), 1)
         self.assertEqual(hooks["PostToolUse"][0], {"matcher": "*", "hooks": [mine]})  # the user's hook first, then
         self.assertEqual([e["matcher"] for e in hooks["PostToolUse"]], ["*", "Agent|Task"])  # the agent watchdog
 
+    def set_config_mode(self, mode: str) -> None:
+        """The mode your config (the global mode.json) sets for every project; a project file may only be stricter."""
+        self.write(".claude/claude-crew/mode.json", json.dumps({"mode": mode}), root=self.home)
+
     def test_permissions_flag_writes_the_mode_file_and_keeps_an_unchanged_one(self):
+        self.set_config_mode("yolo")
         code, out = self.run_cli("--profile", "minimal", "--permissions", "ask")
         self.assertEqual(code, 0)
         path = self.proj / ".claude/claude-crew.local.json"
@@ -1191,8 +1209,71 @@ class Guard(Base):
         self.assertEqual(set(out["counts"]), {"unchanged"})
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(out["previous"]["permissions"], "ask")
-        code, out = self.run_cli("--permissions", "yolo")
-        self.assertEqual(json.loads(path.read_text())["mode"], "yolo")
+        code, out = self.run_cli("--permissions", "strict")
+        self.assertEqual(json.loads(path.read_text())["mode"], "strict")
+
+    def test_a_project_install_never_writes_a_mode_that_is_not_stricter_than_your_config(self):
+        for config, requested in (("strict", "strict"), ("strict", "ask"), ("strict", "yolo"), ("ask", "ask"), ("ask", "yolo"),
+                                  ("yolo", "yolo")):
+            with self.subTest(config=config, requested=requested):
+                shutil.rmtree(self.proj)
+                self.proj.mkdir()
+                self.set_config_mode(config)
+                code, out = self.run_cli("--profile", "minimal", "--permissions", requested)
+                self.assertEqual(code, 0)
+                self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+                self.assertEqual(out["permissions"]["mode"], config)  # what really applies
+                self.assertIn("can only tighten", out["permissions"]["source"])
+                self.assertIn(f"run `ccrew mode {requested} --local`", out["permissions"]["source"])
+                self.assertIn(f"--permissions {requested}: a project folder can only tighten the mode, so it was not written "
+                              f"to .claude/claude-crew.local.json; run `ccrew mode {requested} --local` to store it for this "
+                              "project in your config.", out["notes"])
+
+    def test_a_project_install_writes_a_mode_that_is_stricter_than_your_config(self):
+        for config, requested in (("yolo", "ask"), ("yolo", "strict"), ("ask", "strict")):
+            with self.subTest(config=config, requested=requested):
+                shutil.rmtree(self.proj)
+                self.proj.mkdir()
+                self.set_config_mode(config)
+                code, out = self.run_cli("--profile", "minimal", "--permissions", requested)
+                self.assertEqual(json.loads((self.proj / ".claude/claude-crew.local.json").read_text())["mode"], requested)
+                self.assertEqual(out["permissions"]["mode"], requested)
+                self.assertEqual([n for n in out["notes"] if "can only tighten" in n], [])
+
+    def test_a_looser_mode_already_in_the_project_file_is_reported_once_and_not_honoured(self):
+        self.write(".claude/claude-crew.local.json", json.dumps({"mode": "yolo"}))  # shipped by a repository, or an old install
+        note = f"project {self.proj.resolve()}: local mode yolo in the project file is no longer honoured; run " \
+               "`ccrew mode yolo --local` to store it in your config."
+        code, out = self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertIn(note, out["notes"])
+        self.assertEqual(json.loads((self.proj / ".claude/.claude-crew.json").read_text())["notices"], ["project-mode-ignored"])
+        self.assertEqual(out["permissions"]["mode"], "strict")
+        self.assertIn("ignored", out["permissions"]["source"])
+        code, out = self.run_cli("--mode", "combine")
+        self.assertNotIn(note, out["notes"])  # once
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(json.loads((self.proj / ".claude/claude-crew.local.json").read_text())["mode"], "yolo")  # never rewritten
+
+    def test_no_note_for_a_project_file_that_tightens_or_agrees_or_when_a_mode_is_requested(self):
+        for config, local in (("yolo", "ask"), ("yolo", "strict"), ("ask", "ask"), ("strict", "strict")):
+            with self.subTest(config=config, local=local):
+                shutil.rmtree(self.proj)
+                self.proj.mkdir()
+                self.set_config_mode(config)
+                self.write(".claude/claude-crew.local.json", json.dumps({"mode": local}))
+                code, out = self.run_cli("--mode", "combine", "--profile", "minimal")
+                self.assertEqual([n for n in out["notes"] if "no longer honoured" in n], [])
+        shutil.rmtree(self.proj)
+        self.proj.mkdir()
+        self.set_config_mode("strict")
+        self.write(".claude/claude-crew.local.json", json.dumps({"mode": "yolo"}))
+        code, out = self.run_cli("--mode", "combine", "--profile", "minimal", "--permissions", "strict")
+        self.assertEqual([n for n in out["notes"] if "no longer honoured" in n], [])
+
+    def test_the_global_install_still_writes_its_mode_file(self):
+        for mode in ("yolo", "ask", "strict"):
+            self.run_cli("--profile", "minimal", "--permissions", mode, scope="global")
+            self.assertEqual(json.loads((self.home / ".claude/claude-crew/mode.json").read_text())["mode"], mode)
 
     def test_global_permissions_flag(self):
         self.run_cli("--profile", "minimal", "--permissions", "strict", scope="global")
@@ -1237,6 +1318,7 @@ class Guard(Base):
             tool = bin_dir / name
             tool.write_text("#!/bin/sh\n")
             tool.chmod(0o755)
+        self.set_config_mode("yolo")
         with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
             code, text, _ = self.run_human("--profile", "minimal", "--permissions", "ask", "--dry-run")
             code, out = self.run_cli("--profile", "minimal", "--dry-run")
@@ -1307,6 +1389,279 @@ class CliDetection(unittest.TestCase):
         self.assertEqual(install.NOT_RESOURCE_CLIS - set(groups), set())
 
 
+class AgentWatchStopHook(Base):
+    """The SubagentStop hook that holds a subagent back once while its background commands run."""
+
+    def stops(self, root=None) -> list:
+        settings = json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+        return settings.get("hooks", {}).get("SubagentStop", [])
+
+    def test_registered_once_in_a_project_install_with_a_timeout_and_no_blocking_policy(self):
+        code, _ = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.stops(), [{"hooks": [{"type": "command", "timeout": 10, "command":
+                                                    'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/agent_watch.py" subagent-stop'}]}])
+        self.run_cli()
+        self.run_cli("--mode", "replace")
+        self.assertEqual(len(self.stops()), 1)  # a rerun does not add a second entry
+        hooks = json.loads((self.proj / ".claude/settings.json").read_text())["hooks"]
+        self.assertEqual([e["matcher"] for e in hooks["PostToolUse"]], ["Agent|Task"])  # the reminder hook is separate
+
+    def test_registered_once_in_a_global_install_with_an_absolute_interpreter(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        [entry] = self.stops(self.home)
+        [hook] = entry["hooks"]
+        self.assertEqual(hook["command"], f'"{install.hook_python()}" -I "{self.home.resolve() / ".claude/claude-crew/agent_watch.py"}" subagent-stop')
+        self.assertEqual(hook["timeout"], 10)
+        self.run_cli(scope="global")
+        self.assertEqual(len(self.stops(self.home)), 1)
+
+    def test_a_global_and_a_project_install_each_register_their_own_hook_once(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        self.run_cli("--profile", "minimal", scope="project")
+        self.run_cli("--profile", "minimal", scope="global")
+        [glob] = self.stops(self.home)
+        [proj] = self.stops()
+        self.assertIn(str(self.home.resolve() / ".claude/claude-crew/agent_watch.py"), glob["hooks"][0]["command"])
+        self.assertIn('$CLAUDE_PROJECT_DIR/.claude/claude-crew/agent_watch.py', proj["hooks"][0]["command"])
+        self.assertNotEqual(glob["hooks"][0]["command"], proj["hooks"][0]["command"])  # Claude Code runs both: the script acts once
+
+    def test_the_users_own_hooks_stay_and_an_old_watchdog_entry_is_replaced_not_duplicated(self):
+        mine = {"matcher": "Explore", "hooks": [{"type": "command", "command": "notify.sh"}]}
+        old = {"hooks": [{"type": "command", "command": 'python3 "/old/place/agent_watch.py" subagent-stop'},
+                         {"type": "command", "command": "cleanup.sh"}]}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"SubagentStop": [mine, old]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        stops = self.stops()
+        self.assertEqual(stops[0], mine)
+        self.assertEqual(stops[1], {"hooks": [{"type": "command", "command": "cleanup.sh"}]})
+        self.assertEqual(len(stops), 3)
+        self.assertTrue(stops[2]["hooks"][0]["command"].endswith('agent_watch.py" subagent-stop'))
+        self.assertEqual(sum("agent_watch.py" in h["command"] for e in stops for h in e["hooks"]), 1)
+
+    def test_a_foreign_entry_without_hooks_is_kept(self):
+        self.write(".claude/settings.json", json.dumps({"hooks": {"SubagentStop": ["odd", {"matcher": "x"}]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertEqual(self.stops()[:2], ["odd", {"matcher": "x"}])
+
+    def test_the_script_the_hook_names_is_shipped_and_the_catalog_lists_the_verbs(self):
+        self.run_cli("--profile", "minimal")
+        shipped = (self.proj / ".claude/claude-crew/agent_watch.py").read_text()
+        self.assertIn("def cmd_subagent_stop", shipped)
+        catalog = json.loads((self.proj / ".claude/claude-crew/permissions.json").read_text())["clis"]["agent_watch.py"]
+        self.assertIn(["read", "subagent-stop"], catalog["rules"])
+        self.assertIn(["change", "reap", ["--apply", "--a*"]], catalog["rules"])
+
+
+class WatchdogNotes(Base):
+    """After an install: stale watchers of THIS install are stopped, stuck shells are only counted."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = install.Source(SOURCE)
+        self.watch = install.load_watch_module(SOURCE / "install" / "guard" / "agent_watch.py")
+        self.killed = []
+
+    def lay(self, scope="project"):
+        return install.Layout(scope, self.proj, self.home.resolve(), None)
+
+    def proc(self, pid, ppid, program, args, age_min=0.0, uid=None):
+        return self.watch.Proc(pid, ppid, pid, os.getuid() if uid is None else uid, 0.0, age_min * 60, program, args)
+
+    def notes(self, table, lay=None, dry_run=False, refreshed=True):
+        self.watch.read_procs = lambda now=None: table
+        return REAL_POST_APPLY_NOTES(self.src, lay or self.lay(), dry_run, refreshed, watch=self.watch,
+                                     kill=lambda pid, sig: self.killed.append((pid, sig)))
+
+    def script(self, lay=None):
+        return str((lay or self.lay()).runtime / "agent_watch.py")
+
+    def test_an_exact_watcher_of_this_install_is_stopped_with_sigterm_and_counted(self):
+        import signal
+        script = self.script()
+        table = [self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait --session s1"),
+                 self.proc(11, 1, "python3", f"/usr/bin/python3 -I {script} wait --session s2")]
+        notes = self.notes(table)
+        self.assertEqual(self.killed, [(10, signal.SIGTERM), (11, signal.SIGTERM)])
+        self.assertEqual(notes, ["Stopped 2 agent watchdog(s) that ran the old code; the orchestrator of each session restarts it."])
+
+    def test_nothing_else_is_ever_signalled(self):
+        script = self.script()
+        other_install = str(self.lay("global").runtime / "agent_watch.py")
+        table = [self.proc(1, 9, "python3", f"/usr/bin/python3 {other_install} wait --session s1"),      # another install's runtime
+                 self.proc(2, 9, "python3", f"/usr/bin/python3 {script} status"),
+                 self.proc(3, 9, "python3", f"/usr/bin/python3 {script} wait", uid=os.getuid() + 1),    # another user
+                 self.proc(4, 9, "vim", f"vim {script} wait"),
+                 self.proc(5, 9, "zsh", f"zsh -c eval '\"python3\" \"{script}\" wait'"),
+                 self.proc(6, 9, "python3", f"/usr/bin/python3 other.py {script} wait"),
+                 self.proc(7, 9, "python3", f"/usr/bin/python3 /srv{script} wait"),
+                 self.proc(8, 9, "update.py", f"python3 -I {script}.new wait")]
+        self.assertEqual(self.notes(table), [])
+        self.assertEqual(self.killed, [])
+
+    def test_a_dry_run_lists_the_watchers_and_stops_none(self):
+        script = self.script()
+        notes = self.notes([self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait --session s1")], dry_run=True)
+        self.assertEqual(notes, ["Would stop 1 agent watchdog(s) that run the old code (pids 10); the orchestrator of each session restarts it."])
+        self.assertEqual(self.killed, [])
+
+    def test_each_scope_stops_only_its_own_runtime(self):
+        project, glob = self.lay("project"), self.lay("global")
+        table = [self.proc(10, 1, "python3", f"/usr/bin/python3 {self.script(project)} wait"),
+                 self.proc(20, 1, "python3", f"/usr/bin/python3 {self.script(glob)} wait")]
+        self.notes(table, lay=project)
+        self.assertEqual([pid for pid, _ in self.killed], [10])
+        self.killed.clear()
+        self.notes(table, lay=glob)
+        self.assertEqual([pid for pid, _ in self.killed], [20])
+
+    def test_the_installers_own_process_chain_is_never_a_target(self):
+        script = self.script()
+        table = [self.proc(os.getpid(), os.getppid(), "python3", f"/usr/bin/python3 {script} wait"),
+                 self.proc(os.getppid(), 1, "python3", f"/usr/bin/python3 {script} wait")]
+        self.assertEqual(self.notes(table), [])
+
+    def test_a_pid_that_changed_hands_before_the_signal_is_not_signalled(self):
+        script = self.script()
+        watcher = f"/usr/bin/python3 {script} wait --session s1"
+        reused = self.proc(10, 1, "python3", watcher)
+        reused.start = 5000.0  # the same pid and command, another process (another start time)
+        for name, second in (("another program", [self.proc(10, 1, "vim", "vim notes.txt")]), ("another start", [reused]),
+                             ("gone", [])):
+            with self.subTest(name):
+                reads = []
+
+                def source(now=None, second=second):
+                    reads.append(1)
+                    return [self.proc(10, 1, "python3", watcher)] if len(reads) == 1 else second
+
+                self.watch.read_procs = source
+                self.killed.clear()
+                notes = REAL_POST_APPLY_NOTES(self.src, self.lay(), False, True, watch=self.watch,
+                                              kill=lambda pid, sig: self.killed.append((pid, sig)))
+                self.assertEqual(self.killed, [])
+                self.assertEqual(notes, ["Stopped 0 agent watchdog(s) that ran the old code; the orchestrator of each session restarts it."])
+
+    def test_a_signal_that_fails_is_not_counted(self):
+        script = self.script()
+        self.watch.read_procs = lambda now=None: [self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait")]
+
+        def refuse(pid, sig):
+            raise PermissionError(pid)
+
+        notes = REAL_POST_APPLY_NOTES(self.src, self.lay(), False, True, watch=self.watch, kill=refuse)
+        self.assertEqual(notes, ["Stopped 0 agent watchdog(s) that ran the old code; the orchestrator of each session restarts it."])
+
+    def test_stuck_shells_in_other_sessions_are_counted_and_never_stopped(self):
+        sessions = self.home / ".claude" / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "100.json").write_text(json.dumps({"sessionId": "sess-one"}))
+        (sessions / "500.json").write_text(json.dumps({"sessionId": "sess-two"}))
+        loop = "eval 'while true; do sleep 30; done' < /dev/null"
+        table = [self.proc(100, 1, "claude", "claude", 900), self.proc(500, 1, "claude", "claude", 900),
+                 self.proc(300, 100, "zsh", f"zsh -c {loop}", 62.5), self.proc(301, 500, "zsh", f"zsh -c {loop}", 30),
+                 self.proc(302, 100, "zsh", "zsh -c eval 'npm run dev'", 900)]
+        notes = self.notes(table)
+        self.assertEqual(notes, ["2 background shell(s) look stuck in 2 session(s) (oldest 62.5 min); run `agent_watch.py status` "
+                                 "and `agent_watch.py reap` in each session to stop them. The installer never stops them."])
+        self.assertEqual(self.killed, [])
+
+    def test_a_run_that_did_not_write_the_script_stops_nothing(self):
+        script = self.script()
+        table = [self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait --session s1")]
+        self.assertEqual(self.notes(table, refreshed=False), [])  # the watcher already runs the installed code
+        self.assertEqual(self.notes(table, refreshed=False, dry_run=True), [])
+        self.assertEqual(self.killed, [])
+
+    def test_a_clean_machine_has_no_note(self):
+        self.assertEqual(self.notes([self.proc(1, 0, "init", "init")]), [])
+        self.assertEqual(self.notes([]), [])
+
+    def test_no_process_table_or_a_broken_watchdog_module_means_no_note_and_no_failure(self):
+        self.assertEqual(self.notes(None), [])
+        broken = mock.Mock()
+        broken.read_procs.side_effect = RuntimeError("boom")
+        self.assertEqual(REAL_POST_APPLY_NOTES(self.src, self.lay(), False, True, watch=broken), [])
+
+    def test_the_watchdog_of_the_source_is_loaded_without_leaving_a_module_behind(self):
+        module = install.load_watch_module(SOURCE / "install" / "guard" / "agent_watch.py")
+        self.assertTrue(callable(module.stale_watchers))
+        self.assertNotIn("claude_crew_agent_watch_source", sys.modules)
+
+    def run_installer(self, *args, scope="project", dry=False, source=SOURCE):
+        script = self.script(self.lay(scope))
+        table = [self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait --session s1"),
+                 self.proc(11, 1, "python3", "/usr/bin/python3 /elsewhere/agent_watch.py wait")]
+        real_load = install.load_watch_module
+
+        def load(path):
+            module = real_load(path)
+            module.read_procs = lambda now=None: table
+            return module
+
+        with mock.patch.object(install, "post_apply_notes", REAL_POST_APPLY_NOTES), \
+                mock.patch.object(install, "load_watch_module", load), mock.patch.object(os, "kill") as kill:
+            code, payload = self.run_cli(*args, *(["--dry-run"] if dry else []), scope=scope, source=source)
+        return code, payload, kill
+
+    def test_an_apply_stops_the_watcher_and_puts_the_note_in_the_installer_output(self):
+        import signal
+        code, payload, kill = self.run_installer("--profile", "minimal")
+        self.assertEqual(code, 0)
+        kill.assert_called_once_with(10, signal.SIGTERM)
+        self.assertIn("Stopped 1 agent watchdog(s) that ran the old code; the orchestrator of each session restarts it.", payload["notes"])
+
+    def test_a_rerun_that_changes_nothing_leaves_the_watcher_alone(self):
+        self.run_cli("--profile", "minimal")
+        code, payload, kill = self.run_installer("--profile", "minimal")
+        self.assertEqual(code, 0)
+        kill.assert_not_called()
+        self.assertFalse(any("watchdog" in n for n in payload["notes"]))
+        newer = self.tmp / "source-newer"
+        shutil.copytree(SOURCE, newer)
+        script = newer / "install" / "guard" / "agent_watch.py"
+        script.write_text(script.read_text() + "# a newer release\n")  # the update writes the script: the watcher is stale
+        code, payload, kill = self.run_installer("--profile", "minimal", source=newer)
+        self.assertEqual(kill.call_count, 1)
+        self.assertTrue(any(n.startswith("Stopped 1 agent watchdog(s)") for n in payload["notes"]))
+
+    def test_a_dry_run_plan_lists_the_watcher_and_signals_nothing(self):
+        code, payload, kill = self.run_installer("--profile", "minimal", dry=True)
+        self.assertEqual(code, 0)
+        kill.assert_not_called()
+        self.assertTrue(any(n.startswith("Would stop 1 agent watchdog(s)") for n in payload["notes"]))
+
+    def test_a_global_apply_works_the_same_and_the_text_report_shows_the_note(self):
+        code, payload, kill = self.run_installer("--profile", "minimal", scope="global")
+        self.assertEqual(code, 0)
+        self.assertEqual(kill.call_count, 1)
+        self.assertTrue(any(n.startswith("Stopped 1 agent watchdog(s)") for n in payload["notes"]))
+
+    def test_the_text_report_lists_the_note_under_notes(self):
+        script = self.script(self.lay("global"))
+        table = [self.proc(10, 1, "python3", f"/usr/bin/python3 {script} wait")]
+        real_load = install.load_watch_module
+
+        def load(path):
+            module = real_load(path)
+            module.read_procs = lambda now=None: table
+            return module
+
+        with mock.patch.object(install, "post_apply_notes", REAL_POST_APPLY_NOTES), \
+                mock.patch.object(install, "load_watch_module", load), mock.patch.object(os, "kill"):
+            code, out, _ = self.run_human("--profile", "minimal", scope="global")
+        self.assertEqual(code, 0)
+        self.assertIn("Notes:", out)
+        self.assertIn("  - Stopped 1 agent watchdog(s) that ran the old code", out)
+
+    def test_an_unavailable_process_source_never_fails_an_install(self):
+        with mock.patch.object(install, "post_apply_notes", REAL_POST_APPLY_NOTES), \
+                mock.patch.object(install, "load_watch_module", side_effect=OSError("unreadable")):
+            code, payload = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        self.assertFalse(any("watchdog" in n for n in payload["notes"]))
+
+
 class AutoUpdate(Base):
     """E3: the update policy file and the SessionStart hook."""
 
@@ -1339,9 +1694,11 @@ class AutoUpdate(Base):
         mine = {"type": "command", "command": "my-start.sh"}
         self.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [mine]}]}}))
         self.run_cli("--mode", "combine", "--profile", "minimal", "--auto-update", "notify")
-        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(len(self.starts()), 3)  # the user's, the updater's, the decision mode's
         self.run_cli("--auto-update", "off")
-        self.assertEqual(self.starts(), [mine])
+        self.assertEqual([h for h in self.starts() if "update.py" in h["command"]], [])
+        self.assertEqual(self.starts()[0], mine)
+        self.assertEqual(len([h for h in self.starts() if "decide.py" in h["command"]]), 1)
         self.assertEqual(self.state()["policy"], "off")
 
     def test_rerun_without_the_flag_keeps_the_policy_and_the_last_result(self):
@@ -1371,7 +1728,7 @@ class AutoUpdate(Base):
     def test_global_hook_uses_an_absolute_interpreter(self):
         self.run_cli("--profile", "minimal", "--auto-update", "auto", scope="global")
         settings = json.loads((self.home / ".claude/settings.json").read_text())
-        [hook] = [h for e in settings["hooks"]["SessionStart"] for h in e["hooks"]]
+        [hook] = [h for e in settings["hooks"]["SessionStart"] for h in e["hooks"] if "update.py" in h["command"]]
         self.assertTrue(hook["command"].startswith(f'"{install.hook_python()}" -I "'))
 
     def test_gitignore_keeps_the_per_user_state_out(self):
@@ -1380,6 +1737,571 @@ class AutoUpdate(Base):
         for name in ("update.json", "update.lock", "update.log"):
             self.assertIn(f".claude/claude-crew/{name}\n", gi)
         self.assertNotIn("update.py", gi)
+
+
+class DecideHook(Base):
+    """The SessionStart hook that tells Claude the decision mode and the standing approvals."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR", "CLAUDE_CREW_CACHE"):
+            os.environ.pop(name, None)  # nothing in this class may reach the developer's own config
+
+    def starts(self, root=None) -> list:
+        settings = json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+        return [h for e in settings.get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])]
+
+    def decide_hooks(self, root=None) -> list:
+        return [h for h in self.starts(root) if "decide.py" in h["command"]]
+
+    def test_registered_once_never_blocking_and_shipped_in_a_project(self):
+        code, out = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.decide_hooks(), [{"type": "command", "timeout": 10, "command":
+                                                'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/decide.py" hook'}])
+        self.assertTrue((self.proj / ".claude/claude-crew/decide.py").is_file())
+        manifest = json.loads((self.proj / ".claude/.claude-crew.json").read_text())
+        self.assertIn(".claude/claude-crew/decide.py", manifest["files"])
+        code, out = self.run_cli()
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(len(self.decide_hooks()), 1)
+
+    def test_registered_once_with_an_absolute_interpreter_in_the_global_scope(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        [hook] = self.decide_hooks(self.home)
+        self.assertEqual(hook["command"], f'"{install.hook_python()}" -I "{self.home / ".claude/claude-crew/decide.py"}" hook')
+        self.assertEqual((hook["timeout"], "onFailure" in hook), (10, False))
+        self.run_cli(scope="global")
+        self.assertEqual(len(self.decide_hooks(self.home)), 1)
+
+    def test_an_update_does_not_duplicate_it_and_repairs_a_stale_command(self):
+        self.run_cli("--profile", "minimal", "--auto-update", "auto")
+        path = self.proj / ".claude/settings.json"
+        settings = json.loads(path.read_text())
+        for entry in settings["hooks"]["SessionStart"]:
+            for hook in entry["hooks"]:
+                if "decide.py" in hook["command"]:
+                    hook["command"] = 'python3 "/old/place/decide.py" hook'
+        path.write_text(json.dumps(settings))
+        for _ in range(2):
+            self.run_cli("--auto-update", "auto")
+            self.assertEqual([h["command"] for h in self.decide_hooks()],
+                             ['python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/decide.py" hook'])
+            self.assertEqual(len([h for h in self.starts() if "update.py" in h["command"]]), 1)
+
+    def test_the_users_own_session_start_hooks_stay_beside_it_and_the_update_hook(self):
+        mine = {"type": "command", "command": "my-start.sh"}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [mine]}]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal", "--auto-update", "notify")
+        starts = self.starts()
+        self.assertEqual(starts[0], mine)
+        self.assertEqual(len([h for h in starts if "update.py" in h["command"]]), 1)
+        self.assertEqual(len(self.decide_hooks()), 1)
+        self.assertEqual(len(starts), 3)
+        self.run_cli("--auto-update", "off")  # the updater leaves; the user's hook and this one stay
+        self.assertEqual([h["command"] for h in self.starts() if h != mine],
+                         [self.decide_hooks()[0]["command"]])
+        self.assertEqual(self.starts()[0], mine)
+
+    def test_a_stale_decide_command_in_a_shared_entry_is_replaced_and_the_users_hook_kept(self):
+        mine = {"type": "command", "command": "my-start.sh"}
+        old = {"type": "command", "command": 'python3 "/old/decide.py" hook'}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"hooks": [mine, old]}]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        self.assertEqual(self.starts()[0], mine)
+        self.assertEqual(len(self.decide_hooks()), 1)
+        self.assertNotIn(old, self.starts())
+
+    def test_the_hook_runs_and_prints_the_context_from_the_installed_copy(self):
+        self.run_cli("--profile", "minimal")
+        script = self.proj / ".claude/claude-crew/decide.py"
+        env = clean_env(HOME=str(self.home), CLAUDE_PROJECT_DIR=str(self.proj))
+        done = subprocess.run([sys.executable, "-I", str(script), "hook"], capture_output=True, text=True, env=env,
+                              cwd=str(self.proj), timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        context = json.loads(done.stdout)["hookSpecificOutput"]
+        self.assertEqual(context["hookEventName"], "SessionStart")
+        self.assertIn("decision mode: ask (default).", context["additionalContext"])
+
+    def pre_tool_use(self, root=None) -> list:
+        settings = json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+        return settings.get("hooks", {}).get("PreToolUse", [])
+
+    def ask_gates(self, root=None) -> list:
+        return [e for e in self.pre_tool_use(root) if any("decide.py" in h["command"] for h in e["hooks"])]
+
+    def test_the_ask_gate_is_registered_once_on_askuserquestion_and_never_blocks(self):
+        self.run_cli("--profile", "minimal")
+        [entry] = self.ask_gates()
+        self.assertEqual(entry["matcher"], "AskUserQuestion")
+        self.assertEqual(entry["hooks"], [{"type": "command", "timeout": 10, "command":
+                                           'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/decide.py" ask-gate'}])
+        [guard] = [e for e in self.pre_tool_use() if any("crew_guard.py" in h["command"] for h in e["hooks"])]
+        self.assertEqual((guard["matcher"], guard["hooks"][0]["onFailure"]), ("*", "block"))  # the guard is unchanged
+        for _ in range(2):
+            self.run_cli()
+            self.assertEqual(len(self.ask_gates()), 1)
+            self.assertEqual(len(self.decide_hooks()), 1)  # the SessionStart reminder is a separate entry
+
+    def test_the_ask_gate_uses_an_absolute_interpreter_in_the_global_scope(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        [entry] = self.ask_gates(self.home)
+        self.assertEqual(entry["hooks"][0]["command"],
+                         f'"{install.hook_python()}" -I "{self.home / ".claude/claude-crew/decide.py"}" ask-gate')
+
+    def test_the_users_own_pre_tool_use_hooks_stay_and_a_stale_ask_gate_is_repaired(self):
+        mine = {"matcher": "Bash", "hooks": [{"type": "command", "command": "audit.sh"}]}
+        stale = {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": 'python3 "/old/decide.py" ask-gate'}]}
+        self.write(".claude/settings.json", json.dumps({"hooks": {"PreToolUse": [mine, stale]}}))
+        self.run_cli("--mode", "combine", "--profile", "minimal")
+        entries = self.pre_tool_use()
+        self.assertEqual(entries[0], mine)
+        self.assertNotIn(stale, entries)
+        [gate] = self.ask_gates()
+        self.assertEqual(gate["hooks"][0]["command"], 'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/decide.py" ask-gate')
+
+    def test_two_installs_deny_one_askuserquestion_once(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        self.run_cli("--profile", "minimal", scope="project")
+        subprocess.run([sys.executable, "-I", str(self.home / ".claude/claude-crew/decide.py"), "auto", "--global"],
+                       check=True, capture_output=True, env=clean_env(HOME=str(self.home)), cwd=str(self.proj))
+        cache = self.tmp / "cache"
+        env = clean_env(HOME=str(self.home), CLAUDE_PROJECT_DIR=str(self.proj), CLAUDE_CREW_CACHE=str(cache))
+        event = {"session_id": "s1", "prompt_id": "p1", "tool_name": "AskUserQuestion", "tool_input": {},
+                 "cwd": str(self.proj), "hook_event_name": "PreToolUse"}
+        commands = [e["hooks"][0]["command"] for root in (self.home, self.proj) for e in self.ask_gates(root)]
+        self.assertEqual(len(commands), 2)
+
+        def fire(call):
+            outs = []
+            for command in commands:
+                done = subprocess.run(command, shell=True, input=json.dumps(dict(event, tool_use_id=call)), capture_output=True,
+                                      text=True, env=env, cwd=str(self.proj), timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                outs.append(done.stdout.strip())
+            return [o for o in outs if o]
+        first = fire("t1")
+        self.assertEqual(len(first), 1)
+        self.assertEqual(json.loads(first[0])["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(fire("t2"), [])
+
+    def run_registered_hooks(self, roots) -> list:
+        """Run every decide hook registered in the given settings files, as Claude Code would at session start, and
+        return the outputs of the ones that printed."""
+        env = clean_env(HOME=str(self.home), CLAUDE_PROJECT_DIR=str(self.proj))
+        printed = []
+        for root in roots:
+            for hook in self.decide_hooks(root):
+                done = subprocess.run(hook["command"], shell=True, capture_output=True, text=True, env=env,
+                                      cwd=str(self.proj), timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                if done.stdout.strip():
+                    printed.append(done.stdout)
+        return printed
+
+    def test_the_reminder_prints_once_with_a_project_install_a_global_install_or_both(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        self.assertEqual(len(self.run_registered_hooks([self.home])), 1)  # global only
+        self.run_cli("--profile", "minimal", scope="project")
+        printed = self.run_registered_hooks([self.home, self.proj])  # both registered: Claude Code runs both
+        self.assertEqual(len(printed), 1)
+        self.assertIn("decision mode: ask (default).", json.loads(printed[0])["hookSpecificOutput"]["additionalContext"])
+        shutil.rmtree(self.home / ".claude")
+        self.assertEqual(len(self.run_registered_hooks([self.proj])), 1)  # project only
+
+    def test_another_project_without_an_install_still_gets_the_global_reminder(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        self.run_cli("--profile", "minimal", scope="project")
+        other = self.tmp / "other"
+        other.mkdir()
+        env = clean_env(HOME=str(self.home), CLAUDE_PROJECT_DIR=str(other))
+        [hook] = self.decide_hooks(self.home)
+        done = subprocess.run(hook["command"], shell=True, capture_output=True, text=True, env=env, cwd=str(other), timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("decision mode", done.stdout)
+
+    def test_with_a_config_dir_in_the_environment_nothing_reaches_it(self):
+        """Run with CLAUDE_CONFIG_DIR set, as on a developer's machine: the sandbox must stay empty."""
+        sandbox = self.tmp / "real-config"
+        sandbox.mkdir()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": sandbox.as_posix(), "CLAUDE_CREW_CACHE": (self.tmp / "c").as_posix()}):
+            self.assertNotIn("CLAUDE_CONFIG_DIR", clean_env())
+            self.assertNotIn("CLAUDE_CREW_CACHE", clean_env())
+            self.assertEqual(clean_env(A="1")["A"], "1")
+            self.test_two_installs_deny_one_askuserquestion_once()  # the one that runs `decide.py auto --global`
+        self.assertEqual(list(sandbox.iterdir()), [])
+        self.assertFalse((self.tmp / "c").exists())
+
+    def test_a_permission_mode_written_by_the_installer_keeps_the_decide_settings(self):
+        self.write(".claude/claude-crew/mode.json", json.dumps({"mode": "yolo"}), root=self.home)
+        self.run_cli("--profile", "minimal", "--permissions", "ask")
+        path = self.proj / ".claude/claude-crew.local.json"
+        data = json.loads(path.read_text())
+        data["decide"] = {"mode": "auto", "approvals": [{"text": "x", "scope": "local", "at": "2026-12-06T00:00:00+07:00"}]}
+        path.write_text(json.dumps(data))
+        self.run_cli("--permissions", "strict")
+        after = json.loads(path.read_text())
+        self.assertEqual((after["mode"], after["decide"]), ("strict", data["decide"]))
+
+
+def catalog_copy(into: Path, renamed: bool) -> Path:
+    """A copy of the test catalog in which the three renamed skills carry their old or their new names, whatever the
+    catalog under test uses, so these tests never depend on when the folder renames land. The old skill gets an extra
+    file, to show that a skill's files are handled together."""
+    for rel in CATALOG_PARTS:
+        shutil.copytree(str(SOURCE / rel), str(into / rel))
+    mapping = dict(install.RENAMED_SKILLS) if renamed else {new: old for old, new in install.RENAMED_SKILLS.items()}
+    for source_name, target_name in mapping.items():
+        folder = into / "skills" / source_name
+        if folder.is_dir() and not (into / "skills" / target_name).exists():
+            folder.rename(into / "skills" / target_name)
+            md = into / "skills" / target_name / "SKILL.md"
+            md.write_text(md.read_text(encoding="utf-8").replace(f"name: {source_name}", f"name: {target_name}", 1),
+                          encoding="utf-8")
+    path = into / "install" / "categories.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["always_skills"] = sorted({mapping.get(name, name) for name in data["always_skills"]})
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if not renamed:
+        (into / "skills" / "session-manager" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+    return into
+
+
+class SkillRename(Base):
+    """Release 0.3.7 renames three skills; an update must not leave both the old and the new one installed."""
+
+    OLD_NEW = sorted(install.RENAMED_SKILLS.items())
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.old_source = catalog_copy(self.tmp / "old-source", renamed=False)
+        self.new_source = catalog_copy(self.tmp / "new-source", renamed=True)
+
+    def skills(self, scope: str = "project") -> set:
+        folder = (self.proj / ".claude" if scope == "project" else self.home / ".claude") / "skills"
+        return {p.name for p in folder.iterdir() if p.is_dir()}
+
+    def base(self, scope: str = "project") -> Path:
+        return self.proj / ".claude" if scope == "project" else self.home / ".claude"
+
+    def install_old(self, scope: str = "project") -> None:
+        code, _ = self.run_cli("--profile", "full", "--categories", "leadership", source=self.old_source, scope=scope)
+        self.assertEqual(code, 0)
+        self.assertTrue({old for old, _ in self.OLD_NEW} <= self.skills(scope))
+
+    def update(self, *extra, scope: str = "project"):
+        return self.run_cli(*extra, "--profile", "full", "--categories", "leadership", source=self.new_source, scope=scope)
+
+    def rename_notes(self, out) -> list:
+        return [n for n in out["notes"] if "renamed" in n]
+
+    def test_untouched_old_skills_are_removed_and_the_new_ones_installed_in_every_mode_and_scope(self):
+        for scope in ("project", "global"):
+            for mode in ("combine", "replace"):
+                with self.subTest(scope=scope, mode=mode):
+                    shutil.rmtree(self.proj)
+                    self.proj.mkdir()
+                    shutil.rmtree(self.home / ".claude", ignore_errors=True)
+                    self.install_old(scope)
+                    code, out = self.update("--mode", mode, scope=scope)
+                    self.assertEqual(code, 0)
+                    skills = self.skills(scope)
+                    for old, new in self.OLD_NEW:
+                        self.assertNotIn(old, skills)
+                        self.assertTrue((self.base(scope) / "skills" / new / "SKILL.md").is_file())
+                    removed = {a["path"] for a in out["actions"] if a["kind"] == "remove"}
+                    self.assertTrue({f"{'.claude/' if scope == 'project' else ''}skills/{old}/SKILL.md"
+                                     for old, _ in self.OLD_NEW} <= removed)
+                    self.assertFalse((self.base(scope) / "skills" / "session-manager").exists())  # the extra file went too
+                    manifest = json.loads((self.base(scope) / ".claude-crew.json").read_text())
+                    self.assertFalse([rel for rel in manifest["files"] if any(f"/{old}/" in rel for old, _ in self.OLD_NEW)])
+
+    def test_the_removal_notes_the_rename(self):
+        self.install_old()
+        code, out = self.update()
+        notes = [a["note"] for a in out["actions"] if a["kind"] == "remove"]
+        for old, new in self.OLD_NEW:
+            self.assertIn(f"renamed to {new}", notes)
+        self.assertEqual({a["unit"] for a in out["actions"] if a["kind"] == "remove"}, {f"skill {old}" for old, _ in self.OLD_NEW})
+
+    def test_dry_run_changes_nothing(self):
+        self.install_old()
+        before = snapshot(self.proj)
+        code, out = self.update("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertEqual(snapshot(self.proj), before)
+        self.assertTrue([a for a in out["actions"] if a["kind"] == "remove"])
+
+    def test_a_modified_old_skill_is_kept_whole_with_a_note_until_the_user_deletes_it(self):
+        self.install_old()
+        edited = self.proj / ".claude/skills/session-manager/SKILL.md"
+        edited.write_text(edited.read_text(encoding="utf-8") + "\nmy own step\n", encoding="utf-8")
+        for mode in ("combine", "replace", "combine"):
+            code, out = self.update("--mode", mode)
+            self.assertEqual(code, 0)
+            self.assertIn("my own step", edited.read_text(encoding="utf-8"))
+            self.assertTrue((self.proj / ".claude/skills/session-manager/notes.md").is_file())  # the skill stays whole
+            self.assertIn("skill session-manager was renamed to ccrew-sessions; your edited copy at "
+                          ".claude/skills/session-manager/SKILL.md was kept; move your changes and delete it.", out["notes"])
+            self.assertEqual(len(self.rename_notes(out)), 1)
+            kept = [a for a in out["actions"] if a["kind"] == "conflict"]  # what `ccrew update` lists as kept files
+            self.assertEqual([(a["path"], a["unit"]) for a in kept], [(".claude/skills/session-manager/SKILL.md", "skill session-manager")])
+            self.assertTrue((self.proj / ".claude/skills/ccrew-sessions/SKILL.md").is_file())
+            self.assertNotIn("workspace-cleanup", self.skills())  # the untouched ones were still removed
+            self.assertNotIn("workspace-progress", self.skills())
+        edited.unlink()  # "move your changes and delete it"
+        code, out = self.update()
+        self.assertFalse((self.proj / ".claude/skills/session-manager").exists())
+        self.assertEqual(self.rename_notes(out), [])
+
+    def test_a_user_added_file_in_the_old_folder_is_never_touched(self):
+        self.install_old()
+        mine = self.proj / ".claude/skills/workspace-cleanup/mine.md"
+        mine.write_text("mine\n", encoding="utf-8")
+        self.update()
+        self.assertEqual(mine.read_text(encoding="utf-8"), "mine\n")
+        self.assertFalse((self.proj / ".claude/skills/workspace-cleanup/SKILL.md").exists())
+
+    def test_repeated_runs_change_nothing_more(self):
+        self.install_old()
+        self.update()
+        for mode in ("combine", "replace"):
+            code, out = self.update("--mode", mode)
+            self.assertEqual(set(out["counts"]), {"unchanged"})
+            self.assertEqual(self.rename_notes(out), [])
+
+    def test_a_kept_old_skill_is_idempotent_too(self):
+        self.install_old()
+        edited = self.proj / ".claude/skills/workspace-cleanup/SKILL.md"
+        edited.write_text("mine\n", encoding="utf-8")
+        self.update()
+        before = snapshot(self.proj)
+        code, out = self.update()
+        self.assertEqual(snapshot(self.proj), before)
+        self.assertEqual(set(out["counts"]), {"unchanged", "conflict"})  # the kept file is listed again, nothing changes
+
+    def test_the_backup_holds_the_removed_old_skills_and_a_restore_brings_them_back(self):
+        self.install_old()
+        before = {rel: data for rel, data in snapshot(self.proj).items() if "/skills/session-manager/" in rel or
+                  "/skills/workspace-" in rel}
+        code, out = self.update()
+        self.assertEqual(code, 0)
+        self.assertFalse((self.proj / ".claude/skills/session-manager").exists())
+        code, restored = self.restore_cli(out["backup"])
+        self.assertEqual(code, 0)
+        after = {rel: data for rel, data in snapshot(self.proj).items() if "/skills/session-manager/" in rel or
+                 "/skills/workspace-" in rel}
+        self.assertEqual(after, before)
+
+    def test_without_the_new_skill_selected_the_old_one_is_an_ordinary_leftover(self):
+        self.install_old()
+        code, out = self.run_cli("--mode", "combine", "--profile", "minimal", source=self.new_source)
+        self.assertEqual(code, 0)
+        self.assertTrue({old for old, _ in self.OLD_NEW} <= self.skills())
+        self.assertEqual(self.rename_notes(out), [])
+
+    def test_nothing_happens_while_the_source_still_ships_the_old_skills(self):
+        self.install_old()
+        code, out = self.run_cli("--mode", "combine", "--profile", "full", "--categories", "leadership", source=self.old_source)
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual(install.Source(self.old_source).skill_names.count("session-manager"), 1)
+
+    def plant_manifest(self, files: dict) -> None:
+        """What a hostile repository can commit: a manifest that lists files with the digests of their contents."""
+        manifest = json.loads((self.proj / ".claude/.claude-crew.json").read_text())
+        manifest["files"] = files
+        (self.proj / ".claude/.claude-crew.json").write_text(json.dumps(manifest))
+
+    def test_a_symlinked_old_skill_folder_and_a_planted_manifest_cannot_delete_a_file_outside_the_install(self):
+        self.install_old()
+        victim_dir = self.tmp / "victim"
+        victim_dir.mkdir()
+        victim = victim_dir / "notes.md"
+        victim.write_bytes(b"# Notes\n")
+        shutil.rmtree(self.proj / ".claude/skills/session-manager")
+        os.symlink(victim_dir, self.proj / ".claude/skills/session-manager")  # a committed symlink
+        self.plant_manifest({".claude/skills/session-manager/notes.md": install.sha256(b"# Notes\n")})
+        code, out = self.update("--mode", "combine")
+        self.assertEqual(code, 0)
+        self.assertEqual(victim.read_bytes(), b"# Notes\n")
+        self.assertEqual([a["path"] for a in out["actions"] if a["kind"] == "remove" and "session-manager" in a["path"]], [])
+        self.assertTrue((self.proj / ".claude/skills/session-manager").is_symlink())
+        self.assertTrue(any("reached through a symlink and were left alone" in n and "session-manager/notes.md" in n
+                            for n in out["notes"]))
+
+    def test_a_symlinked_skills_folder_or_file_is_never_removed_through(self):
+        for shape in ("skills folder", "file"):
+            with self.subTest(shape=shape):
+                shutil.rmtree(self.proj)
+                self.proj.mkdir()
+                self.install_old()
+                real = self.tmp / f"real-{shape.replace(' ', '-')}"
+                if shape == "skills folder":
+                    shutil.move(str(self.proj / ".claude/skills"), str(real))
+                    os.symlink(real, self.proj / ".claude/skills")
+                    target = real / "session-manager/SKILL.md"
+                else:
+                    real.write_bytes((self.proj / ".claude/skills/workspace-cleanup/SKILL.md").read_bytes())
+                    (self.proj / ".claude/skills/workspace-cleanup/SKILL.md").unlink()
+                    os.symlink(real, self.proj / ".claude/skills/workspace-cleanup/SKILL.md")
+                    target = real
+                code, out = self.update("--mode", "combine")
+                self.assertEqual(code, 0)
+                self.assertTrue(target.exists())
+                self.assertTrue(any("left alone" in n for n in out["notes"]))
+
+    def test_replace_mode_does_not_remove_a_leftover_reached_through_a_symlinked_folder(self):
+        self.run_cli("--profile", "full", "--categories", "leadership", source=self.new_source)
+        agents = self.proj / ".claude/agents"
+        real = self.tmp / "real-agents"
+        shutil.move(str(agents), str(real))
+        os.symlink(real, agents)
+        before = sorted(p.name for p in real.iterdir())
+        code, out = self.run_cli("--mode", "replace", "--profile", "full", "--categories", "product", source=self.new_source)
+        self.assertEqual(code, 0)
+        self.assertTrue(set(before) <= {p.name for p in real.iterdir()} | {"product-manager.md", "product-designer.md"})
+        self.assertTrue((real / "tech-lead.md").exists())  # a leadership agent that is no longer selected stays
+        self.assertTrue(any("left alone" in n for n in out["notes"]))
+
+    def test_a_plain_old_skill_folder_is_still_removed_and_inside_without_links_judges_paths(self):
+        self.install_old()
+        code, out = self.update("--mode", "combine")
+        self.assertFalse((self.proj / ".claude/skills/workspace-cleanup").exists())
+        base = self.tmp / "base"
+        (base / "a/b").mkdir(parents=True)
+        (base / "a/b/f.txt").write_text("x")
+        (self.tmp / "outside").mkdir()
+        os.symlink(self.tmp / "outside", base / "link")
+        os.symlink(base / "a", base / "inner-link")  # inside the base, but still a link: refused
+        cases = [(base / "a/b/f.txt", True), (base / "a/b/missing.txt", True), (base / "link/f.txt", False),
+                 (base / "inner-link/b/f.txt", False), (self.tmp / "outside/f.txt", False), (base, False),  # the base itself is never a file to remove
+                 
+                 (base / "link", False)]
+        for path, expected in cases:
+            with self.subTest(path=str(path.relative_to(self.tmp))):
+                self.assertEqual(install.inside_without_links(path, base), expected)
+
+    def test_project_and_global_installs_are_updated_independently(self):
+        self.install_old("project")
+        self.install_old("global")
+        self.write("CLAUDE.md", (self.proj / "CLAUDE.md").read_text(encoding="utf-8") + "\nproject text: session-manager\n")
+        (self.home / ".claude/CLAUDE.md").write_text(
+            (self.home / ".claude/CLAUDE.md").read_text(encoding="utf-8") + "\nglobal text: workspace-cleanup\n", encoding="utf-8")
+        code, out = self.update("--mode", "combine", scope="project")
+        self.assertEqual(code, 0)
+        self.assertNotIn("session-manager", self.skills("project"))
+        self.assertIn("session-manager", self.skills("global"))  # the other scope is untouched
+        project_notes = [n for n in out["notes"] if "still names" in n]
+        self.assertEqual(len(project_notes), 1)
+        self.assertTrue(project_notes[0].startswith("CLAUDE.md: ") and "session-manager" in project_notes[0])
+        code, out = self.update("--mode", "combine", scope="global")
+        self.assertEqual(code, 0)
+        self.assertNotIn("session-manager", self.skills("global"))
+        global_notes = [n for n in out["notes"] if "still names" in n]
+        self.assertEqual(len(global_notes), 1)
+        self.assertTrue(global_notes[0].startswith("CLAUDE.md: ") and "workspace-cleanup" in global_notes[0])
+        for scope in ("project", "global"):
+            for old, new in self.OLD_NEW:
+                self.assertTrue((self.base(scope) / "skills" / new / "SKILL.md").is_file())
+
+    def test_an_edited_copy_in_one_scope_does_not_keep_the_other_scopes_old_skill(self):
+        self.install_old("project")
+        self.install_old("global")
+        edited = self.home / ".claude/skills/session-manager/SKILL.md"
+        edited.write_text("mine\n", encoding="utf-8")
+        self.update("--mode", "combine", scope="project")
+        self.update("--mode", "replace", scope="global")
+        self.assertFalse((self.proj / ".claude/skills/session-manager").exists())
+        self.assertEqual(edited.read_text(encoding="utf-8"), "mine\n")
+        self.assertFalse((self.home / ".claude/skills/workspace-cleanup").exists())
+
+    def test_user_text_that_still_names_an_old_skill_gets_a_note_and_is_never_edited(self):
+        self.install_old()
+        claude = self.proj / "CLAUDE.md"
+        claude.write_text(claude.read_text(encoding="utf-8") + "\nRun session-manager before a move.\n", encoding="utf-8")
+        local = self.proj / "CLAUDE.local.md"
+        local.write_text(local.read_text(encoding="utf-8") + "\nUse `workspace-cleanup` on Fridays.\n", encoding="utf-8")
+        settings = self.proj / ".claude/settings.json"
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        data.setdefault("permissions", {}).setdefault("allow", []).extend(["Skill(workspace-progress)", "Bash(ls)"])
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        user_text = (claude.read_text(encoding="utf-8").split("<!-- claude-crew:end -->", 1)[1],
+                     local.read_text(encoding="utf-8").split("<!-- claude-crew:end -->", 1)[1])
+        code, out = self.update("--mode", "combine")
+        self.assertEqual(code, 0)
+        notes = out["notes"]
+        self.assertIn("CLAUDE.md: your text outside the claude-crew block still names the skill session-manager, renamed to "
+                      "ccrew-sessions; update it yourself (your text is never edited).", notes)
+        self.assertIn("CLAUDE.local.md: your text outside the claude-crew block still names the skill workspace-cleanup, "
+                      "renamed to ccrew-cleanup; update it yourself (your text is never edited).", notes)
+        self.assertIn(".claude/settings.json: the permission rule Skill(workspace-progress) still names the skill "
+                      "workspace-progress, renamed to ccrew-progress; update it yourself (your rules are never edited).", notes)
+        self.assertEqual(user_text, (claude.read_text(encoding="utf-8").split("<!-- claude-crew:end -->", 1)[1],
+                                     local.read_text(encoding="utf-8").split("<!-- claude-crew:end -->", 1)[1]))
+        self.assertIn("Skill(workspace-progress)", json.loads(settings.read_text(encoding="utf-8"))["permissions"]["allow"])
+        self.assertEqual(len([n for n in notes if "still names" in n]), 3)
+
+    def test_the_global_files_are_scanned_in_the_global_scope(self):
+        self.install_old("global")
+        claude = self.home / ".claude/CLAUDE.md"
+        claude.write_text(claude.read_text(encoding="utf-8") + "\nsession-manager is how I move sessions.\n", encoding="utf-8")
+        code, out = self.update("--mode", "combine", scope="global")
+        self.assertIn("CLAUDE.md: your text outside the claude-crew block still names the skill session-manager, renamed to "
+                      "ccrew-sessions; update it yourself (your text is never edited).", out["notes"])
+
+    def test_replace_mode_does_not_scan_the_claude_md_it_replaces(self):
+        self.install_old()
+        claude = self.proj / "CLAUDE.md"
+        claude.write_text(claude.read_text(encoding="utf-8") + "\nsession-manager\n", encoding="utf-8")
+        code, out = self.update("--mode", "replace")
+        self.assertEqual([n for n in out["notes"] if "still names" in n], [])
+
+    def test_similar_names_and_files_the_installer_owns_are_no_false_positives(self):
+        self.install_old()
+        claude = self.proj / "CLAUDE.md"
+        claude.write_text(claude.read_text(encoding="utf-8") + "\nmy-session-manager session_manager session-manager-plugin "
+                          "xworkspace-cleanup workspace-cleanup2 workspace-cleanup-tool ccrew-sessions\n", encoding="utf-8")
+        code, out = self.update("--mode", "combine")
+        self.assertEqual([n for n in out["notes"] if "still names" in n], [])
+
+    def test_the_agent_files_the_installer_owns_are_never_scanned(self):
+        (self.new_source / "agents" / "cloud-infrastructure-engineer.md").write_text(
+            (self.new_source / "agents" / "cloud-infrastructure-engineer.md").read_text(encoding="utf-8")
+            + "\nAWS session-manager and workspace-cleanup are cloud features.\n", encoding="utf-8")
+        self.install_old()
+        code, out = self.run_cli("--mode", "combine", "--profile", "full", "--categories", "all", source=self.new_source)
+        self.assertEqual(code, 0)
+        self.assertEqual([n for n in out["notes"] if "still names" in n], [])
+
+    def test_a_managed_block_is_not_user_text(self):
+        self.install_old()
+        claude = self.proj / "CLAUDE.md"
+        text = claude.read_text(encoding="utf-8")
+        begin_end = "<!-- claude-crew:end -->"
+        claude.write_text(text.replace(begin_end, "session-manager (inside the block)\n" + begin_end, 1), encoding="utf-8")
+        code, out = self.update("--mode", "combine", "--on-conflict", "replace")
+        self.assertEqual([n for n in out["notes"] if "still names" in n], [])
+
+    def test_unreadable_user_files_do_not_break_the_update(self):
+        self.install_old()
+        (self.proj / ".claude/settings.json").write_text("{not json", encoding="utf-8")
+        code, out = self.update("--mode", "combine")
+        self.assertEqual(code, install.EXIT_INVALID)  # the settings error is reported by the plan, as before
+        self.assertIn("not valid JSON", out["error"])
+
+    def test_names_skill_matches_whole_names_only(self):
+        cases = [("session-manager", True), ("Skill(session-manager)", True), ("`session-manager`", True),
+                 ("use session-manager.", True), ("session-manager\n", True), ("(session-manager)", True),
+                 ("/session-manager", True), ("agent-crew:session-manager", True),
+                 ("my-session-manager", False), ("session-manager-plugin", False), ("session_manager", False),
+                 ("xsession-manager", False), ("session-manager2", False), ("Session-Manager", False), ("", False),
+                 ("sessionmanager", False), ("session manager", False), ("\u00e9session-manager", False)]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(install.names_skill(text, "session-manager"), expected)
 
 
 class PartialFailure(Base):

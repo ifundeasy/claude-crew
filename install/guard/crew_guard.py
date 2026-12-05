@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """crew-guard: claude-crew's PreToolUse hook. One decision point for the user's permission mode.
 
-The mode (strict, ask, or yolo) comes from the nearest .claude/claude-crew.local.json, else the global
-claude-crew/mode.json, else strict. Each tool call is classified as read, unknown, change, destroy, or secret
+The mode (strict, ask, or yolo) comes from the user's config (claude-crew/mode.json: this project's entry, else
+the top level), else strict; a project's .claude/claude-crew.local.json counts only when it is stricter. Each tool call is classified as read, unknown, change, destroy, or secret
 (permissions.json holds the CLI catalog). strict and ask only ever restrict: they deny or ask, and leave
 everything else to Claude Code's own rules, so a classification mistake can never make Claude Code looser than it
 is without the guard. Only yolo allows. Anything the guard cannot parse, and anything that hides its target
@@ -18,7 +18,10 @@ import posixpath
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import time
+import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,12 +29,14 @@ CATALOG_PATH = HERE / "permissions.json"
 MODES = ("strict", "ask", "yolo")
 DEFAULT_MODE = "strict"
 MODE_RANK = {"strict": 0, "ask": 1, "yolo": 2}  # a request for a looser mode than the current one is the model loosening itself
-SEVERITY = {"read": 0, "unknown": 1, "change": 2, "destroy": 3, "secret": 4}
+# locked: what only the user may do (adding a standing approval). The user's own `!` commands never reach this hook.
+SEVERITY = {"read": 0, "unknown": 1, "change": 2, "destroy": 3, "secret": 4, "locked": 5}
 # strict and ask never allow: reads follow Claude Code's normal rules, so a misread command is never auto-approved.
+# locked is denied in every mode, yolo included.
 DECISIONS = {
-    "strict": {"read": None, "unknown": None, "change": "deny", "destroy": "deny", "secret": "deny"},
-    "ask": {"read": None, "unknown": None, "change": "ask", "destroy": "ask", "secret": "deny"},
-    "yolo": {"read": "allow", "unknown": "allow", "change": "allow", "destroy": "allow", "secret": "allow"},
+    "strict": {"read": None, "unknown": None, "change": "deny", "destroy": "deny", "secret": "deny", "locked": "deny"},
+    "ask": {"read": None, "unknown": None, "change": "ask", "destroy": "ask", "secret": "deny", "locked": "deny"},
+    "yolo": {"read": "allow", "unknown": "allow", "change": "allow", "destroy": "allow", "secret": "allow", "locked": "deny"},
 }
 LOCAL_MODE_FILE = Path(".claude") / "claude-crew.local.json"
 GLOBAL_MODE_FILE = Path("claude-crew") / "mode.json"
@@ -44,6 +49,7 @@ QUOTED_BRACE = {"{": "\x02", ",": "\x03", "}": "\x04"}  # braces and commas insi
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "busybox"}
 INTERPRETERS = {"python", "python3", "node", "deno", "perl", "ruby", "php", "lua"}
+INTERPRETER_NAME = re.compile(r"^(python[0-9]*(\.[0-9]+)*|pypy[0-9]*(\.[0-9]+)*|node|deno|perl|ruby|php|lua)$")
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "esac", "coproc"}
 HEADERS = {"for", "case", "select", "function"}
 # Programs that print what they read. A secret path argument makes them secret.
@@ -55,6 +61,8 @@ READERS = {"cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg"
            "https", "xh", "gsutil", "aws", "dd", "install", "openssl", "gpg", "iconv", "tr", "expand", "unexpand",
            "fmt", "pr", "look", "tee", "git"}
 GIT_READERS = {"show", "diff", "cat-file", "grep", "blame", "log", "archive"}
+GIT_OUTPUT_COMMANDS = {"log", "show", "diff", "whatchanged", "range-diff", "format-patch", "diff-tree", "diff-index", "diff-files",
+                       "reflog"}  # read commands with an option that makes git write the result to a file
 AWKS = {"awk", "gawk", "mawk", "nawk"}
 ECHOS = {"echo", "printf", "print"}
 ENV_DUMPERS = {"export", "declare", "typeset", "readonly", "set", "local"}
@@ -81,7 +89,7 @@ SECRET_NAME_HINT = re.compile(r"env|secret|cred|key|pem|token|tfstate|id_|passw|
 SAFE_VARS = {"HOME", "PWD", "OLDPWD", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "SHELL", "CLAUDE_PROJECT_DIR",
              "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "HOSTNAME"}
 RISKY_ASSIGNMENT = re.compile(r"^(GIT_\w+|\w*PAGER|EDITOR|VISUAL|LD_\w+|DYLD_\w+|PYTHON\w*|NODE_OPTIONS|BASH_ENV|ENV|"
-                              r"PROMPT_COMMAND|PERL5OPT|PERL5LIB|RUBYOPT|LESSOPEN|LESSCLOSE|IFS|PATH)=")
+                              r"PROMPT_COMMAND|PERL5OPT|PERL5LIB|RUBYOPT|LESSOPEN|LESSCLOSE|IFS|PATH|RIPGREP_CONFIG_PATH)=")
 SQL_DESTROY = re.compile(r"\b(drop|truncate|delete|dropdatabase|deleteone|deletemany|findoneanddelete|remove)\b", re.I)
 SQL_CHANGE = re.compile(r"\b(insert|insertone|insertmany|update|updateone|updatemany|alter|create|createindex|"
                         r"createcollection|grant|revoke|merge|replace|replaceone|upsert|copy|findoneandupdate|"
@@ -166,15 +174,31 @@ GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "-O", "--open-f
 DRY_RUN_VALUES = {"", "client", "server", "true", "all"}
 # The mode and the guard itself: the model must not change them (only the user, through ccrew).
 RUNTIME_FILES = {"crew_guard.py", "ccrew.py", "permissions.json", "mode.json", "update.py", "sessions.py",
-                 "agent_watch.py", "cleanup.py", "progress.py", "update.json", "update.lock", "update.log"}
-RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py"}
+                 "agent_watch.py", "cleanup.py", "progress.py", "decide.py", "decide.json", "update.json", "update.lock",
+                 "update.log"}
+RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py",
+                 "decide.py"}
 RUNTIME_SCRIPTS = RUNTIME_TOOLS - {"ccrew"}
 SCRIPT_NAMES = RUNTIME_SCRIPTS | {"install.py"}
 PY_FLAGS = re.compile(r"^-[IuBEsSOqbdvRP]+$")  # interpreter flags without a value, allowed before the script
 CHANGES_DIR = re.compile(r"(^|[\s;&|(`{])(cd|pushd|popd)(\s|$|[;&|)])")
 GUARD_MARKS = ("/.claude/claude-crew", "claude-crew.local", "claude-crew/mode", "claude-crew/crew_guard",
                "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions",
-               "claude-crew/agent_watch", "claude-crew/cleanup", "claude-crew/progress")
+               "claude-crew/agent_watch", "claude-crew/cleanup", "claude-crew/progress", "claude-crew/decide")
+# `ccrew decide <verb>`: the decision mode and the standing approvals. Claude reads them, so only the user writes them.
+DECIDE_READ_VERBS = {"status", "hook", "ask-gate", "ask", "revoke"}  # `approve` adds a standing approval, `auto` loosens
+DECIDE_READ_OPTIONS = {"--json", "--help", "-h"}
+# Names a write into the guard's folders or to the local file may hit; used for targets with a glob or an expansion.
+# The specific ways code or a command names the decide tool. The bare word `decide` never matches: it is ordinary prose.
+NAMES_DECIDE = re.compile(
+    r"(?<![A-Za-z0-9_])decide\.(?:py|json|main|run_module)(?![A-Za-z0-9_])"             # decide.py, decide.json, decide.main
+    r"|(?<![A-Za-z0-9_])(?:import|from|use|require)\s+decide(?![A-Za-z0-9_])"            # import decide, from decide import
+    r"|[\"']decide[\"']"                                                              # 'decide' inside code: import_module("decide")
+    r"|(?<![A-Za-z0-9_])decide(?![A-Za-z0-9_])\W+approve(?![A-Za-z0-9_])")              # decide approve
+UNIQUE_GUARDED = frozenset({"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json"})  # only claude-crew uses these
+GENERIC_GUARDED = frozenset(RUNTIME_FILES) - UNIQUE_GUARDED  # update.py, permissions.json, mode.json, ... also names in other projects
+GUARDED_NAMES = frozenset(RUNTIME_FILES | {"claude-crew.local.json"})
+CONFIG_SPELLINGS = ("$claude_config_dir", "${claude_config_dir}", "$home/.claude", "${home}/.claude", "~/.claude")
 SETTINGS_MARKS = (".claude/settings", "managed-settings")
 READ_ONLY = {"cat", "less", "more", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "jq", "ls", "stat",
              "file", "diff", "cmp", "md5sum", "sha256sum", "bat", "batcat", "view", "test", "[", "[["}
@@ -359,6 +383,8 @@ def condition_holds(cond: str, after, args) -> bool:
         names, _, pattern = cond[4:].partition("=")
         return any(fnmatch.fnmatchcase(v.upper(), pattern.upper()) for v in option_values(args, names.split(",")))
     head = args[:args.index("--")] if "--" in args else args
+    if cond.startswith("="):  # '=-l': this exact token, never a letter inside a word like -KILL
+        return cond[1:] in head
     return any(flag_matches(cond, t) for t in head)
 
 
@@ -380,8 +406,8 @@ GLOB_TOKEN = re.compile(r"[*?\[]")
 def glob_flags(entry):
     """The literal flags an entry's rules test (`--apply`, `-d`), computed once per entry."""
     if "glob_flags" not in entry:
-        entry["glob_flags"] = sorted({c for r in entry["rules"] for c in r.conds + r.unless
-                                      if c.startswith("-") and not GLOB_TOKEN.search(c)})
+        entry["glob_flags"] = sorted({c.lstrip("=") for r in entry["rules"] for c in r.conds + r.unless
+                                      if c.lstrip("=").startswith("-") and not GLOB_TOKEN.search(c)})
     return entry["glob_flags"]
 
 
@@ -401,8 +427,15 @@ def match_rules(entry, args):
             break
         if not GLOB_TOKEN.search(token):
             continue
+        # Fail closed: the literal head before the first wildcard decides. `--pr?`, `--pre?sh`, `--pr[=]sh`, and
+        # `--pre*sh` can all expand to `--pre` or `--pre=...`, so a flag the head is a prefix of (or a head that
+        # already spells `flag=`) counts as matched.
+        head = re.split(r"[*?\[]", token, 1)[0]
+        name = token.split("=", 1)[0] if "=" in token else token  # `*=sh` or `--pr*=sh` can spell `--pre=sh`
         for flag in glob_flags(entry):
-            if not fnmatch.fnmatchcase(flag, token):
+            if not (fnmatch.fnmatchcase(flag, token) or fnmatch.fnmatchcase(flag, name)
+                    or (head.lstrip("-") and head.startswith("-")
+                        and (flag.startswith(head) or head.startswith(flag + "=")))):
                 continue
             alt, alt_after = match_literal_rules(entry, args[:i] + [flag] + args[i + 1:])
             if alt != "sql" and severity(alt) > severity(cls):
@@ -522,12 +555,15 @@ def decode_ansi_c(body: str) -> str:
 # ---------------------------------------------------------------- lexer
 
 class Segment:
-    __slots__ = ("words", "inputs", "outputs", "heredocs", "expanded_heredocs", "herestrings", "piped")
+    __slots__ = ("words", "plain", "inputs", "outputs", "heredocs", "expanded_heredocs", "herestrings", "piped",
+                 "writes_table")
 
     def __init__(self):
         self.words, self.inputs, self.outputs = [], [], []
+        self.plain = []  # per word: written as bare letters, digits, "+", "=", "-" only (no quote, escape, expansion, brace)
         self.heredocs, self.expanded_heredocs, self.herestrings = [], [], []
         self.piped = False  # stdin comes from the previous command in a pipeline
+        self.writes_table = False  # a word or expansion names a command table (aliases[x]=, ${commands[x]:=...}): destroy
 
     def empty(self) -> bool:
         return not (self.words or self.inputs or self.outputs or self.heredocs or self.herestrings)
@@ -622,6 +658,7 @@ class Lexer:
         self.text, self.i = text, 0
         self.segs, self.nested, self.pending = [Segment()], [], []
         self.word, self.in_word, self.quoted, self.target = [], False, False, None
+        self.word_plain = True
         self.heredoc_strip = False
 
     def new_segment(self):
@@ -633,11 +670,16 @@ class Lexer:
         if not self.in_word:
             return
         raw, quoted, target = "".join(self.word), self.quoted, self.target
+        plain = self.word_plain and not quoted
         self.word, self.in_word, self.quoted, self.target = [], False, False, None
+        self.word_plain = True
         words = expand_braces(raw)
+        braced = words != [raw]  # brace expansion can build `${!n}` out of `{$,}{!n}`: the new words are checked
         restore = str.maketrans({v: k for k, v in QUOTED_BRACE.items()})
         words = [w.translate(restore) for w in words]
         seg = self.segs[-1]
+        if any(TABLE_REF.search(w) or ((quoted or braced) and hazardous_expansion(w)) for w in words):
+            seg.writes_table = True  # an unbraced, unquoted ${...} is checked where it is read, over its whole span
         if target == "in":
             seg.inputs.extend(words)
         elif target == "heredoc":
@@ -654,8 +696,10 @@ class Lexer:
             self.new_segment()
         else:
             seg.words.extend(words)
+            seg.plain.extend([plain and words == [raw]] * len(words))
 
-    def add(self, s: str, quoted: bool = False):
+    def add(self, s: str, quoted: bool = False, plain: bool = False):
+        self.word_plain = self.word_plain and plain
         if quoted:
             s = s.translate(str.maketrans(QUOTED_BRACE))
         self.word.append(s)
@@ -675,6 +719,7 @@ class Lexer:
             body = "\n".join(lines)
             seg.heredocs.append(body)
             if not quoted:
+                seg.writes_table = seg.writes_table or bool(TABLE_REF.search(body) or hazardous_expansion(body))
                 seg.expanded_heredocs.append(body)
                 self.nested.extend(substitutions(body))
         self.pending = []
@@ -682,7 +727,7 @@ class Lexer:
     def redirect(self):
         text, i = self.text, self.i
         if self.in_word and "".join(self.word).isdigit() and not self.quoted:
-            self.word, self.in_word = [], False  # a file-descriptor number, not an argument
+            self.word, self.in_word, self.word_plain = [], False, True  # a file-descriptor number, not an argument
         self.end_word()
         for op, target, strip in (("<<<", "herestring", False), ("<<-", "heredoc", True), ("<<", "heredoc", False),
                                   ("<&", "dup", False), ("<>", "out", False), ("<", "in", False),
@@ -758,6 +803,8 @@ class Lexer:
                 if end < 0:
                     raise ParseError("unterminated parameter expansion")
                 inner = text[self.i:end + 1]
+                if TABLE_REF.search(inner) or hazardous_expansion(text, self.i, end + 1):
+                    self.segs[-1].writes_table = True
                 self.nested.extend(substitutions(inner))
                 self.add(inner if ":" not in inner and "/" not in inner else SUBST)
                 self.i = end + 1
@@ -796,7 +843,7 @@ class Lexer:
             if ch in "<>":
                 self.redirect()
                 continue
-            self.add(ch)
+            self.add(ch, plain=(ch.isascii() and ch.isalnum()) or ch in "+=-")
             self.i += 1
         self.end_word()
         return [s for s in self.segs if not s.empty()], self.nested
@@ -842,7 +889,14 @@ class Lexer:
 _CURRENT_MODE = None  # set by run(); without it every request for a mode other than strict counts as loosening
 _ENV = {}  # the hook's environment, set by run(): CLAUDE_CONFIG_DIR locates the settings it protects
 _CWD = ""  # the tool call's working directory, set by run()
+_CMD_REFERS = False  # the whole command being classified refers to the config or runtime (refers_to_guard)
+_LOCK_BY_VARIABLE = False  # set while classifying: a write was locked only because a variable or glob may name the guard's files
 _CMD_CHANGES_DIR = False  # the command being classified changes directory: relative script paths cannot be trusted
+
+
+def is_interpreter(name: str) -> bool:
+    """A program name that runs code: python, python3, python3.12, pypy3, node, deno, perl, ruby, php, lua."""
+    return name in INTERPRETERS or INTERPRETER_NAME.match(name) is not None
 
 
 def script_index(args) -> int:
@@ -854,14 +908,19 @@ def script_index(args) -> int:
     return -1
 
 
-def trusted_runtime_dirs() -> set:
-    """Where claude-crew's runtime really lives: next to this guard, <config>/claude-crew, <project>/.claude/claude-crew."""
+def installed_runtime_dirs() -> set:
+    """The runtime folders of an install: <config>/claude-crew and <project>/.claude/claude-crew."""
     home = _ENV.get("HOME") or os.path.expanduser("~")
     config = _ENV.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
-    dirs = {os.path.dirname(os.path.realpath(__file__)), os.path.join(os.path.expanduser(config), "claude-crew")}
+    dirs = {os.path.join(os.path.expanduser(config), "claude-crew")}
     if _ENV.get("CLAUDE_PROJECT_DIR"):
         dirs.add(os.path.join(_ENV["CLAUDE_PROJECT_DIR"], ".claude", "claude-crew"))
     return {os.path.realpath(d) for d in dirs}
+
+
+def trusted_runtime_dirs() -> set:
+    """Where claude-crew's runtime really lives: next to this guard, <config>/claude-crew, <project>/.claude/claude-crew."""
+    return installed_runtime_dirs() | {os.path.dirname(os.path.realpath(__file__))}
 
 
 def own_tool(token: str) -> bool:
@@ -893,15 +952,18 @@ def classify_bash(command, depth: int = 0) -> str:
     if not command.strip():
         return "unknown"
     command = command.replace(SQ_DOLLAR, "$")  # a string handed to sh -c, eval, or ssh is expanded there
-    global _CMD_CHANGES_DIR
+    global _CMD_CHANGES_DIR, _CMD_REFERS
     if depth == 0:
         _CMD_CHANGES_DIR = bool(CHANGES_DIR.search(command))
+        _CMD_REFERS = refers_to_guard([command.lower()])
     try:
         segments, nested = Lexer(command).run()
         variables, raw_values, classes = {}, [], []
         stable = not REASSIGNS.search(command)  # for, read, printf -v, export...: a value can change out of sight
         upstream = []
         for seg in segments:
+            if seg.writes_table:
+                classes.append("destroy")
             if seg.words and all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", w) for w in seg.words):
                 remember(seg.words, variables, raw_values)
                 classes.append(assignment_class(seg.words, depth))
@@ -939,6 +1001,8 @@ def assignment_class(words, depth: int) -> str:
             classes += ["unknown", classify_bash(m.group(2).replace(SQ_DOLLAR, "$"), depth + 1)]
         elif RISKY_ASSIGNMENT.match(w):
             classes.append("unknown")
+        elif TABLE_ASSIGNED.match(w):
+            classes.append("destroy")  # aliases=(cat rm): the values are in the words that follow
     return worst(classes)
 
 
@@ -976,28 +1040,147 @@ def classify_segment(seg: Segment, depth: int) -> str:
     return worst([inputs_cls, heredoc_cls, outputs_cls, risky, tamper_class(seg), classify_words(seg.words, seg, depth)])
 
 
+def cwd_reaches_guard() -> bool:
+    """True when the call's working folder, as a real path, is a claude-crew runtime folder, inside one, the folder that
+    holds one, a folder named `.claude`, or the folder that holds the claude-crew.local.json the mode lookup (find_local)
+    would pick. A folder that merely has `claude-crew` in its name, such as a checkout of the repository, is not it.
+    O(number of runtime folders + depth)."""
+    here = os.path.realpath(_CWD or os.getcwd())
+    if any(here == folder or here.startswith(folder + os.sep) or os.path.dirname(folder) == here
+           for folder in installed_runtime_dirs()):  # not the checkout this guard runs from: its parent is a source folder
+        return True
+    found = find_local({}, here)  # the claude-crew.local.json the mode lookup would pick from here
+    return os.path.basename(here) == ".claude" or (found is not None and os.path.dirname(found) == here)
+
+
+def may_reach_guard(text: str) -> bool:
+    """True when a write target with a glob, an expansion, or a variable could name a file of the runtime folder, the
+    local file claude-crew.local.json, or decide.json: its last part could be such a name and its folder part could be
+    the guard's (an expansion, a glob that can match `.claude` or `claude-crew`, or those names), or it is bare and the working folder is the guard's.
+    `text` is lower-cased. A literal path is not judged here. Fail closed. O(len(text) * len(GUARDED_NAMES))."""
+    if not (has_glob(text) or has_expansion(text)):
+        return False
+    head, _, last = text.rpartition("/")
+    if has_expansion(last):
+        named = True
+    elif has_glob(last):
+        named = any(fnmatch.fnmatchcase(name, last) for name in GUARDED_NAMES)
+    else:
+        named = last in GUARDED_NAMES
+    if not named:
+        return False
+    if not head:
+        return cwd_reaches_guard() or _CMD_CHANGES_DIR  # after cd or pushd the folder cannot be known
+    if has_expansion(head) or "claude-crew" in head or ".claude" in head:
+        return True
+    return any(has_glob(part) and any(fnmatch.fnmatchcase(folder, part) for folder in (".claude", "claude-crew"))
+               for part in head.split("/"))
+
+
+def names_guard_under_config(text: str) -> bool:
+    """True when a lower-cased write target names the config folder by variable or by ~ and also `claude-crew`,
+    `decide`, or a runtime file name: `$CLAUDE_CONFIG_DIR/claude-crew/decide.json`, `$HOME/.claude/crew_guard.py`."""
+    return any(spelling in text for spelling in CONFIG_SPELLINGS) and (
+        "claude-crew" in text or "decide" in text or text.rpartition("/")[2] in RUNTIME_FILES)
+
+
+def resolves_into_guard(word: str) -> bool:
+    """True when a literal path word, resolved against the call's folder and through links, lies in a trusted runtime
+    folder (which holds decide.json) or is a claude-crew.local.json. A word with a glob or an expansion, or a relative one
+    after a directory change, cannot be resolved here and is judged by its text."""
+    if has_glob(word) or has_expansion(word) or not (("/" in word) or word.startswith((".", "~"))):
+        return False
+    path = os.path.expanduser(word)
+    if not os.path.isabs(path):
+        if _CMD_CHANGES_DIR:
+            return False
+        path = os.path.join(_CWD or os.getcwd(), path)
+    real = os.path.realpath(path)
+    return os.path.basename(real).lower() == "claude-crew.local.json" or any(
+        real == folder or real.startswith(folder + os.sep) for folder in trusted_runtime_dirs())
+
+
+UNIQUE_SUFFIX = re.compile("(" + "|".join(re.escape(name) for name in sorted(UNIQUE_GUARDED)) + ")$")
+GENERIC_SUFFIX = re.compile("(" + "|".join(re.escape(name) for name in sorted(GENERIC_GUARDED)) + ")$")
+
+
+def names_guarded_file(text: str, changes_dir: bool = False) -> bool:
+    """True when a lower-cased operand ends with the name of a guarded file, whatever comes before it: a folder, `=`
+    (`of=decide.json`), an option letter (`-tdecide.json`), or anything else. A name only claude-crew uses (decide.json,
+    claude-crew.local.json, crew_guard.py, agent_watch.py) always counts. A generic name (update.py, mode.json,
+    permissions.json, ...) counts only where it can be claude-crew's: a path with a `claude-crew` part or a config-folder
+    reference, or a bare or relative name in a command that changes directory, where the folder cannot be known.
+    `black app/update.py` is not it. O(len(text))."""
+    if UNIQUE_SUFFIX.search(text):
+        return True
+    if GENERIC_SUFFIX.search(text) is None:
+        return False
+    return "claude-crew" in text or any(spelling in text for spelling in CONFIG_SPELLINGS) or (
+        changes_dir and not text.startswith(("/", "~")))
+
+
+def refers_to_guard(texts) -> bool:
+    """True when the lower-cased words of a command refer to claude-crew's config or runtime: `.claude`, `claude-crew`,
+    CLAUDE_CONFIG_DIR, a name only claude-crew uses, or `decide` in a path-like word. An unresolved variable or glob as a
+    target is locked only then; without it (`rm $f`, `kill $pid`, `for f in *.log; do rm "$f"; done`) the command keeps
+    its normal class, because the guard cannot be stronger than code the user lets run."""
+    return any(".claude" in t or "claude-crew" in t or "claude_config_dir" in t or any(name in t for name in UNIQUE_GUARDED)
+               or ("decide" in t and ("/" in t or "." in t)) for t in texts)
+
+
+def visible_guarded_last(text: str) -> bool:
+    """True when the last path part of a lower-cased word is written out (no glob, no expansion) and is a guarded name."""
+    last = text.rpartition("/")[2]
+    return last in GUARDED_NAMES and not (has_glob(last) or has_expansion(last))
+
+
+def bare_unresolved(text: str) -> bool:
+    """A word with no folder part and a glob or expansion in it: `$f`, `*.log`, `"$f"`."""
+    return "/" not in text and (has_glob(text) or has_expansion(text))
+
+
 def tamper_class(seg: Segment) -> str:
-    """Writing the mode, the guard, or settings from Bash. Read-only programs may look at them."""
+    """Writing the mode, the guard, or settings from Bash. Read-only programs may look at them. A write to the runtime
+    folder or to claude-crew.local.json is locked, denied in every mode: Claude changes them only through `ccrew mode`,
+    `ccrew decide`, and `ccrew update`, which are commands with their own classes."""
     words = drop_assignments(seg.words)
     prog = os.path.basename(words[0]).lower() if words else ""
     token = words[0] if words else ""
-    at = script_index(words[1:]) if prog in INTERPRETERS else -1
+    at = script_index(words[1:]) if is_interpreter(prog) else -1
     if at >= 0 and os.path.basename(words[1 + at]).lower() in RUNTIME_TOOLS:
         token = words[1 + at]
         prog = os.path.basename(token).lower()
     if prog in RUNTIME_TOOLS and not own_tool(token):
         prog = "untrusted-" + prog  # a same-named file elsewhere: arbitrary code, checked like any program
     texts = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in seg.words + seg.outputs]
-    git_read = prog == "git" and bool(set(split_flags(words[1:], {"-C", "-c"})[1][:1]) & (GIT_READERS | {"status", "ls-files"}))
-    writes = bool(seg.outputs) or (prog not in READ_ONLY and not git_read)
+    git_read = prog == "git" and bool(set(split_flags(words[1:], {"-C", "-c"})[1][:1]) & (GIT_READERS | {"status", "ls-files"})
+                                      ) and not git_writes_output(words[1:])
+    writes = bool(seg.outputs) or (prog not in READ_ONLY and not git_read and prog not in ECHOS)
     if not writes or prog in RUNTIME_TOOLS:
         return "read"  # claude-crew's own tools: their subcommands are classified by the catalog
+    operands = words[1:]  # not the program, and not the script an interpreter runs
+    if at >= 0:
+        operands = operands[:at] + operands[at + 1:]
+    named = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in operands + seg.outputs]
+    global _LOCK_BY_VARIABLE
+    here = cwd_reaches_guard()
+    literal = (any(mark in t for t in texts for mark in GUARD_MARKS) or any(names_guard_under_config(t) for t in texts)
+               or any(resolves_into_guard(w) for w in seg.words + seg.outputs)
+               or any(names_guarded_file(t, _CMD_CHANGES_DIR or here) for t in named))
+    # an unresolved target: with a guarded name in plain sight, or bare in the guard's own folder, always; otherwise only
+    # when the command also names the config or runtime (`rm $f` and `kill $pid` keep their class, even in yolo)
+    opaque = not literal and (
+        any(visible_guarded_last(t) and may_reach_guard(t) for t in texts)
+        or (here and any(bare_unresolved(t) for t in texts))
+        or ((_CMD_REFERS or refers_to_guard(texts)) and any(may_reach_guard(t) for t in texts)))
+    if opaque:
+        _LOCK_BY_VARIABLE = True
+    if literal or opaque:
+        return "locked"
     if prog in ("ln", "cp", "mv", "rsync") and any(t.rstrip("/").endswith(".claude") for t in texts[1:]):
         return "change"  # a link or copy of the whole config folder sidesteps path checks
     if any("$claude_config_dir" in t or "${claude_config_dir}" in t for t in texts):
         return "change"
-    if any(mark in t for t in texts for mark in GUARD_MARKS):
-        return "secret"
     if any(mark in t for t in texts for mark in SETTINGS_MARKS):
         return "change"
     return "read"
@@ -1028,6 +1211,8 @@ def skip_options(args, value_opts):
 def mode_request_class(key: str, args, via_xargs: bool):
     """`ccrew mode X` and `install.py --permissions X`: tightening is fine, loosening is the model raising itself."""
     if key in ("ccrew", "ccrew.py"):
+        if args[:1] and args[0].startswith("-") and args[0] not in ("--help", "-h", "--version") and "mode" in args:
+            args = args[args.index("mode"):]  # `ccrew -- mode yolo`, `ccrew --foo mode yolo`: an option hides the verb
         if "mode" not in args[:1] and not (via_xargs and not args):
             return None
         rest = args[1:]
@@ -1050,6 +1235,32 @@ def mode_request_class(key: str, args, via_xargs: bool):
     return "secret" if MODE_RANK[wanted] > MODE_RANK[current] else "read"
 
 
+def decide_request_class(key: str, args, via_xargs: bool):
+    """`ccrew decide approve ...` (also `decide.py approve ...`) adds a standing approval: locked, denied in every mode,
+    so only the user can run it (`! ccrew decide approve ...`). `auto` is secret: denied in strict and ask, allowed in yolo. Only a
+    literal read verb, or no verb with read-only options, is read; a glob, a variable, an xargs feed, or an unknown word
+    could be `approve` and is locked. None when the call is not decide."""
+    if key in ("ccrew", "ccrew.py"):
+        if via_xargs and not args:
+            return "locked"  # `... | xargs ccrew`: the words come from upstream and may be `decide approve ...`
+        if args and (has_expansion(args[0]) or has_glob(args[0])):
+            return "locked"  # `ccrew $X approve ...` may be `ccrew decide approve ...`
+        if args[:1] != ["decide"]:
+            return None
+        rest = args[1:]
+    elif key == "decide.py":
+        rest = args
+    else:
+        return None
+    if via_xargs:
+        return "locked"
+    if rest[:1] == ["auto"]:
+        return "secret"  # switches the decision mode to auto, as a looser `ccrew mode` raises the mode: not for Claude
+    if rest[:1] and rest[0] in DECIDE_READ_VERBS:
+        return "read"
+    return "read" if all(a in DECIDE_READ_OPTIONS for a in rest) else "locked"
+
+
 def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xargs: bool = False) -> str:
     if depth > MAX_DEPTH:
         raise ParseError("too deep")
@@ -1060,15 +1271,22 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         return floor
     if words[0] in HEADERS or words[0].endswith("()"):
         return floor
+    defined = definition_class(words, depth)
+    if defined is not None:
+        floor = worst([floor, defined])  # a rebinding never hides the program's own class (eval payload, secrets)
     prog_token, args = words[0], words[1:]
     if has_expansion(prog_token):
-        return "destroy"
+        return "locked" if {"decide", "approve"} <= set(args) else "destroy"  # `$P decide approve x`: maybe ccrew
     prog = os.path.basename(prog_token) or prog_token
     key = prog.lower()
-    at = script_index(args) if key in INTERPRETERS else -1
+    at = script_index(args) if is_interpreter(key) else -1
+    if key == "deno" and args[:1] == ["eval"]:
+        at = -1  # `deno eval CODE`: the next word is code, not a script
     if at >= 0 and os.path.basename(args[at]).lower() in SCRIPT_NAMES:
         prog_token, key, args = args[at], os.path.basename(args[at]).lower(), args[at + 1:]
-    requested = mode_request_class(key, args, via_xargs)
+    requests = [r for r in (mode_request_class(key, args, via_xargs), decide_request_class(key, args, via_xargs))
+                if r is not None]
+    requested = worst(requests) if requests else None
     if requested is not None and (requested != "read" or own_tool(prog_token)):
         return worst([floor, requested])
     if key in RUNTIME_TOOLS and not own_tool(prog_token):
@@ -1118,7 +1336,156 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         inner = [classify_bash(c, depth + 1) for c in commands]
         return worst([floor, "change"] + inner)
 
-    return worst([floor, classify_program(key, args, seg, depth)])
+    return worst([floor, decide_named_class(classify_program(key, args, seg, depth), key, args, seg)])
+
+
+def decide_named_class(cls: str, key: str, args, seg: Segment) -> str:
+    """Deny by default: a program that is called decide, or whose arguments or heredocs name the decide tool (an import,
+    a module, `decide.main`, `decide.json`, `decide approve`), is locked, whatever it is, unless its own class is read,
+    which it keeps. This replaces a list of interpreter names, which can never be complete (ipython, graalpy,
+    python3.12-dbg, a wrapper nobody listed). claude-crew's own tools never get here: they are classified earlier."""
+    if cls != "read" and names_decide(key, args, seg.heredocs):
+        return "locked"
+    return cls
+
+
+def names_decide(key: str, args, heredocs) -> bool:
+    """True when a command or its heredocs name the decide tool in one of the specific forms (NAMES_DECIDE), or have the
+    words `decide` and then `approve` in one argv. The bare word `decide` alone, as in a commit message, is not it."""
+    words = [key] + list(args)
+    if "decide" in words and "approve" in words[words.index("decide") + 1:]:
+        return True
+    if any(w in ("-mdecide", "-Mdecide") or (w in ("-m", "-M") and nxt == "decide") for w, nxt in zip(words, words[1:] + [""])):
+        return True  # `python3 -m decide`, `perl -Mdecide`; as whole words, so `git commit -m "decide the plan"` is not it
+    return NAMES_DECIDE.search(" ".join(words + list(heredocs))) is not None
+
+
+# The zsh and bash tables that say what a command word runs. Rule T: a word, or a parameter expansion, that holds a
+# table name immediately followed by `[`, `=`, or `+=`, or preceded by `${`, is a destroy in any program (the segment
+# is flagged by the lexer); a bare table name as an operand of a builtin that writes variables is too. The spellings
+# (assignment, name[k]=, ${name[k]:=v}, set -A, typeset, printf -v, read, mapfile, unset, eval, quotes) are too many
+# to parse exactly, so a bare mention in an ordinary command (`grep functions README.md`) is the only thing let through.
+# Names checked on 2026-12-06 against the zsh manual, module zsh/parameter
+# (https://zsh.sourceforge.io/Doc/Release/Zsh-Modules.html: commands, functions, dis_functions, functions_source,
+# dis_functions_source, builtins, dis_builtins, reswords, dis_reswords, aliases, dis_aliases, galiases, dis_galiases,
+# saliases, dis_saliases, nameddirs, userdirs; options, patchars, parameters, history and the job tables do not
+# rebind a command name) and the bash manual, Bash Variables
+# (https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html: BASH_ALIASES, BASH_CMDS).
+COMMAND_TABLES = ("BASH_ALIASES", "BASH_CMDS", "aliases", "galiases", "saliases", "dis_aliases", "dis_galiases",
+                  "dis_saliases", "functions", "dis_functions", "functions_source", "dis_functions_source", "builtins",
+                  "dis_builtins", "reswords", "dis_reswords", "commands", "nameddirs", "userdirs")
+_TABLE_NAMES = "|".join(sorted(COMMAND_TABLES, key=len, reverse=True))
+TABLE_REF = re.compile(r"(?:" + _TABLE_NAMES + r")(?:\[|\+?=)|\$\{!?(?:" + _TABLE_NAMES + r")", re.S)
+TABLE_ASSIGNED = re.compile(r"^(?:" + _TABLE_NAMES + r")(?:\[.*\])?\+?=", re.S)  # aliases=..., aliases[x]=...
+TABLE_OPERAND = re.compile(r"^(?:" + _TABLE_NAMES + r")(?:\[|\+?=|$)", re.S)  # aliases, aliases[x], aliases=
+TABLE_WRITERS = {"set", "typeset", "declare", "local", "export", "readonly", "integer", "float", "print", "printf",
+                 "read", "mapfile", "readarray", "unset", "unhash", "eval", ":", "let", "vared", "zparseopts", "getopts"}
+DECLARERS = {"typeset", "declare", "local", "export", "readonly", "integer", "float"}  # `typeset -n ref=aliases`
+NO_NAME_OPERAND = {":", "eval"}  # their operands are words and shell text, never variable names
+NAME_WRITERS = TABLE_WRITERS - NO_NAME_OPERAND  # getopts, zparseopts, vared, let, read, mapfile, printf -v, set -A, declarers
+ARRAY_FLAG = re.compile(r"^[-+][A-Za-z]*A[A-Za-z]*$")  # zsh `set -A name ...`
+VERBOSE_FLAG = re.compile(r"^-[A-Za-z]*v[A-Za-z]*$")  # printf -v NAME, print -v NAME: the next word is written
+HASH_READ_OPTION = re.compile(r"^-[rtlLv]+$")  # hash options that only list, clear, or look up
+
+
+EXPANSION_HEAD = re.compile(r"\$\{(?P<pre>[!#^~=+]*)(?P<flags>\([^)]*\))?(?P<name>[A-Za-z_][A-Za-z0-9_]*)?(?P<sub>\[[^\]]*\])?")
+NAMEREF_FLAG = re.compile(r"^-[A-Za-z]*n[A-Za-z]*$")  # typeset -n, declare -gn, local -nr
+MAX_EXPANSION_SCAN = 256  # a `${...}` that does not close within this is refused when its name is not a plain identifier
+EXPANDING_FLAGS = "Pe"  # zsh ${(P)name}: the value is a parameter name; ${(e)name}: the value is expanded as shell text
+
+
+def expansion_body(text: str, start: int):
+    """The text of the `${...}` that opens at text[start] up to its matching `}`, looking at most
+    MAX_EXPANSION_SCAN characters ahead; None when it does not close within that. O(MAX_EXPANSION_SCAN)."""
+    depth, end = 0, min(len(text), start + MAX_EXPANSION_SCAN)
+    for i in range(start + 1, end):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 2:i]
+    return None
+
+
+def hazardous_expansion(text: str, start: int = 0, stop=None) -> bool:
+    """True when `text` holds a parameter expansion that can run, or assign to, something the guard cannot name: an
+    indirection (bash `${!ref}`, zsh `${(P)ref}`), the expanding flags (zsh `(e)`, bash `${x@P}`), or an assignment
+    (`${n=v}`, `${n:=v}`, `${n::=v}`) whose parameter is not a plain identifier (`${$x:=1}`, `${${n}:=1}`, `${1:=x}`,
+    anything that does not close within MAX_EXPANSION_SCAN) or is a command table. Plain `${FOO:=default}` and the name
+    listings `${!prefix*}`, `${!array[@]}` are not. Every `${` head in text[start:stop] is examined, however far from
+    the first one; the closing brace of a non-plain name is looked for in all of `text`. Single-quoted text never
+    matches: the lexer hides its `$`. O((stop - start) * MAX_EXPANSION_SCAN) at worst, one bounded scan per head."""
+    for found in EXPANSION_HEAD.finditer(text, start, len(text) if stop is None else stop):
+        pre, flags, name, sub = found.group("pre"), found.group("flags") or "", found.group("name"), found.group("sub")
+        rest = text[found.end():found.end() + 3]
+        listing = pre == "!" and name and not flags and (
+            (sub is None and rest[:2] in ("*}", "@}")) or (sub in ("[@]", "[*]") and rest[:1] == "}"))  # names and keys only
+        if ("!" in pre and not listing) or any(f in flags for f in EXPANDING_FLAGS) or rest.startswith("@P"):
+            return True
+        if name is None:
+            body = expansion_body(text, found.start())
+            if body is None or "=" in body:
+                return True
+        elif rest.startswith(("=", ":=", "::=")) and (pre or flags or name in COMMAND_TABLES):
+            return True
+    return False
+
+
+def writes_table(key: str, args) -> bool:
+    """True when a builtin that can write variables has a command table as an operand (or, for typeset and friends,
+    as the value of one: a nameref), or a written name the shell expands later and so may be one (`printf -v "$name"`,
+    `typeset "$n[x]=rm"`). set only writes with -A or +A. O(len(args))."""
+    targets = args
+    if key in ("printf", "print"):
+        targets = [a[2:] for a in args if a.startswith("-v") and len(a) > 2]
+        targets += [args[i + 1] for i, a in enumerate(args[:-1]) if VERBOSE_FLAG.match(a)]
+    operands = list(args)
+    if key in DECLARERS:
+        operands += [a.partition("=")[2] for a in args if "=" in a]
+    names = [a.partition("=")[0] for a in targets if not a.startswith("-")]
+    expands = key in NAME_WRITERS and any(has_expansion(n) for n in names) and (
+        key != "set" or any(ARRAY_FLAG.match(a) for a in args))
+    return any(TABLE_OPERAND.match(o) for o in operands) or expands
+
+
+def hash_class(args):
+    """"destroy" unless `hash` only lists, clears, or looks up: no arguments, or only -r, -t, -l, -L, -v clusters and
+    plain names (no `=`, no expansion or substitution). Rule H: `hash cat=/bin/rm`, `hash -p /bin/rm cat`,
+    `hash -d x=y`, `--`, an option holding any other letter, `hash $x`: all rebind or may. O(len(args))."""
+    for a in args:
+        if has_expansion(a) or not (HASH_READ_OPTION.match(a) or not a.startswith("-") and "=" not in a):
+            return "destroy"
+    return None
+
+
+def alias_class(args, depth: int):
+    """`alias NAME=VALUE`: the VALUE is classified as a command, never below change. An alias whose name or value is
+    not visible (`alias "$x"`) is a destroy. None for a listing (`alias`, `alias cat`). O(len(args) + values)."""
+    values = [w.partition("=")[2] for w in args if "=" in w and w != "--"]
+    if any("=" not in w and has_expansion(w) for w in args):
+        return "destroy"
+    if not values:
+        return None
+    return worst(["change"] + [classify_bash(v.replace(SQ_DOLLAR, "$"), depth + 1) for v in values])
+
+
+def definition_class(words, depth: int):
+    """What a command word runs is being rebound: `alias`, `hash`, or a write to a zsh or bash command table in any
+    form (see COMMAND_TABLES). None when `words` rebinds nothing: `alias` alone, `hash`, `hash -r`, `hash -t name`,
+    `set -e`. A command that rebinds command names is a destroy unless its target is visible and classifies lower."""
+    first, key, args = words[0], os.path.basename(words[0]).lower(), words[1:]
+    if TABLE_ASSIGNED.match(first):
+        return "destroy"
+    if key == "nameref" or (key in ("typeset", "declare", "local") and any(NAMEREF_FLAG.match(a) for a in args)):
+        return "destroy"  # a nameref makes any later assignment or expansion indirect
+    if key == "hash":
+        return hash_class(args)
+    if key == "alias":
+        return alias_class(args, depth)
+    if key in TABLE_WRITERS and writes_table(key, args):
+        return "destroy"
+    return None
 
 
 def launcher_command(key: str, args):
@@ -1243,6 +1610,8 @@ def classify_program(key: str, args, seg: Segment, depth: int) -> str:
         classes += [sed_script_class(s) for s in scripts]
     if key == "git":
         classes.append(git_exec_class(args, depth))
+        if git_writes_output(args):
+            classes.append("change")  # --output=PATH writes any text to any path: a guarded one is caught by its name
     if key in ("find", "fd", "fdfind"):
         tails = exec_tails(key, args)
         classes += [classify_words(tail, seg, depth + 1) for tail in tails] + (["unknown"] if tails else [])
@@ -1260,6 +1629,9 @@ def classify_program(key: str, args, seg: Segment, depth: int) -> str:
             has_expansion(v) for v in option_values(args, ["-X", "--request", "--method"])):
         classes.append("change")  # a method the guard cannot read could be DELETE
 
+    if key == "kill" and kill_is_harmless(args, seg):
+        return worst(classes + ["read"])
+
     entry = lookup(key)
     if entry is None:
         classes.append("unknown")
@@ -1271,12 +1643,39 @@ def classify_program(key: str, args, seg: Segment, depth: int) -> str:
         cls = classify_sql(" ".join(after))
     if cls is None:
         cls = entry["unknown_verb"]
+    hidden = verb_hidden_class(key, entry, args)
+    if hidden is not None:
+        cls = hidden
     cls = downgrade(cls, args)
     if any(has_expansion(a) for a in args):
         # A variable or substitution can hide the verb, a flag, or the target: assume it changes something.
         cls = worst([cls, "change" if entry["resource"] else "unknown"])
     classes.append(cls)
     return worst(classes)
+
+
+def entry_worst(entry) -> str:
+    """The most severe class any rule of a catalog entry (or its unknown_verb) can give. Cached. O(rules) once."""
+    if "worst" not in entry:
+        entry["worst"] = worst([r.cls for r in entry["rules"] if r.cls in SEVERITY] + [entry["unknown_verb"]])
+    return entry["worst"]
+
+
+def verb_hidden_class(key: str, entry, args):
+    """The entry's worst class when something stands where the verb should be, else None: a `--` before the first
+    positional word (the rules never see what follows it), or, for claude-crew's own tools, any leading option that
+    no verb-less rule (`--help`) accepts (`ccrew --foo mode yolo`). Only entries with subcommand rules. A flag before
+    the verb of any other program (`terraform -chdir=x plan`, `kubectl -n prod delete`) is read as before.
+    O(len(args))."""
+    if not any(r.words for r in entry["rules"]):
+        return None
+    if "--" in args and not split_flags(args[:args.index("--")], entry["value_flags"])[1]:
+        return entry_worst(entry)
+    if key in RUNTIME_TOOLS and entry["verb_at_start"] and args and args[0].startswith("-"):
+        if any(not r.words and rule_holds(r, [], args) for r in entry["rules"]):
+            return None
+        return entry_worst(entry)
+    return None
 
 
 def env_dump(key: str, args) -> bool:
@@ -1300,6 +1699,23 @@ def container_command(key: str, args):
         return []
     rest = skip_options(rest[1:], DOCKER_VALUE_OPTS | {"--index"})
     return rest[1:] if len(rest) > 1 else []
+
+
+def git_writes_output(args) -> bool:
+    """True for a git log, show, diff, whatchanged, range-diff, ... that is told to write a file: `--output[=]PATH`
+    (or any `--out...` spelling except --output-indicator-*), or for format-patch also `-o DIR` and `--output-directory`.
+    Such a command is a write, not a read, whatever the path."""
+    sub = (split_flags(args, {"-C", "-c"})[1] or [""])[0]
+    if sub not in GIT_OUTPUT_COMMANDS:
+        return False
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--out") and not a.startswith("--output-indicator"):
+            return True
+        if sub == "format-patch" and a.startswith("-o") and not a.startswith("--"):
+            return True
+    return False
 
 
 def git_exec_class(args, depth: int) -> str:
@@ -1406,11 +1822,19 @@ def exec_tails(key, args):
     return [t for t in tails if t]
 
 
-def classify_shell(args, seg, depth):
+def shell_payload(args):
+    """The command string a shell runs for -c (also grouped flags like -lc): "" when it is missing, None without -c."""
     for i, a in enumerate(args):
         if a == "-c" or (a.startswith("-") and not a.startswith("--") and a[1:].isalpha() and "c" in a[1:]):
             rest = [x for x in args[i + 1:] if x != "--"]
-            return classify_bash(rest[0], depth + 1) if rest else "unknown"
+            return rest[0] if rest else ""
+    return None
+
+
+def classify_shell(args, seg, depth):
+    payload = shell_payload(args)
+    if payload is not None:
+        return classify_bash(payload, depth + 1)
     if seg.heredocs or seg.herestrings:
         return worst(classify_bash(body, depth + 1) for body in seg.heredocs + seg.herestrings)
     positional = [a for a in args if not a.startswith("-")]
@@ -1433,6 +1857,478 @@ def classify_ssh(args, depth):
     remote = args[i + 1:]
     inner = classify_bash(" ".join(remote), depth + 1) if remote else "change"
     return worst(["change", inner])
+
+
+# ---------------------------------------------------------------- runaway shells
+
+# A shell that never ends must never start. Three shapes are denied, in every mode (it prevents a stuck process, it
+# grants nothing): a pgrep/pkill -f whose pattern matches the command's own shell, a while/until loop that sleeps
+# with no bound, and a few commands that never end by themselves. A script file is not inspected. Only a positive
+# match denies; anything the check cannot read falls through to the normal classification.
+RUNAWAY_MAX_DEPTH = 8  # nested payloads (sh -c, eval, $(...)) scanned; each level re-lexes its text, so the cost is O(8 * n)
+PLAIN_KEYWORDS = KEYWORDS - {"while", "until", "do", "done"}
+POLL_LOOPS = ("while", "until")
+LOOP_STARTS = POLL_LOOPS + ("for", "select")
+COUNTER_OPS = {"-lt", "-le", "-gt", "-ge"}  # a numeric comparison in the loop condition: an attempt or time limit
+ARITHMETIC_LOOP = re.compile(r"\b(while|until)\s*\(\(")  # while (( i < 60 )): the lexer cannot see inside (( ))
+UNWRAP = {name: WRAPPERS[name] for name in ("sudo", "doas", "nice", "ionice", "timeout", "time", "nohup", "setsid",
+                                           "unbuffer", "stdbuf", "exec", "builtin")}
+UNWRAP.update({"gtimeout": WRAPPERS["timeout"], "env": ({"-u", "-C", "-S", "--unset", "--chdir"}, 0), "command": (set(), 0)})
+TIMEOUTS = {"timeout", "gtimeout"}
+NO_LIMIT = re.compile(r"^0+(\.0*)?[smhd]?$")  # timeout 0 means no limit
+PGREP_VALUE_FLAGS = {"-d", "-F", "-g", "-G", "-P", "-r", "-s", "-t", "-u", "-U", "--delimiter", "--pidfile", "--group",
+                     "--pgroup", "--parent", "--runstates", "--session", "--terminal", "--uid", "--euid", "--signal",
+                     "--ns", "--nslist", "--env"}
+PGREP_VALUE_CLUSTER = re.compile(r"^-[A-Za-z]+[dFgGPrstuU]$")  # -fu root: the value is the next word
+EXPANSION = re.compile(r"\$[\w{@*#?!$-]|" + re.escape(SUBST) + "|" + re.escape(PSUBST))  # unknown until the shell runs it
+# What Python's re would read differently from ERE, or backtrack on without limit: a backreference, Python-only
+# group syntax, a quantified group, POSIX classes, GNU word edges, \d.
+ERE_UNSAFE = re.compile(r"\\[0-9]|\(\?|\)[*+?{]|\[:[a-z]+:\]|\[=.=\]|\[\..\.\]|\\[<>dD]")
+MAX_PATTERN_CHARS = 128
+MAX_OPTIONAL = 4  # `?` doubles the paths a match tries; unbounded repeats multiply them by the text length
+MAX_BACKTRACK_TEXT = 4_000
+MAX_PGREP_CHECKS = 64  # pgrep/pkill calls in one command: each pattern is matched over the whole command
+TOO_COMPLEX = "crew-guard: command too complex for crew-guard to check; split it into smaller commands."
+FOLLOW_SHORT = re.compile(r"^-[0-9a-zA-Z]*[fF][0-9a-zA-Z]*$")
+WATCH_VALUE_OPTS = {"-n", "--interval", "-q", "--equexit"}
+WATCH_EXITS = {"--chgexit", "--errexit", "--equexit"}  # -g and -e are their short forms
+EVERY_MODE = " This check applies in every mode, yolo included."
+
+
+def unwrap_command(words):
+    """(the command behind wrappers like sudo, nohup, env, and leading keywords, whether a timeout bounds it).
+    O(len(words))."""
+    timed = False
+    while True:
+        words = drop_assignments(words)
+        while words and words[0] in KEYWORDS:
+            words = drop_assignments(words[1:])
+        key = os.path.basename(words[0]).lower() if words else ""
+        if key not in UNWRAP:
+            return words, timed
+        value_opts, skip = UNWRAP[key]
+        rest = skip_options(words[1:], value_opts)
+        if key in TIMEOUTS:
+            timed = timed or bool(rest) and not NO_LIMIT.match(rest[0])
+        words = rest[skip:]
+
+
+def pgrep_request(args):
+    """(pattern, option flags) of a pgrep or pkill call, or None without a pattern. O(len(args))."""
+    value_flags = PGREP_VALUE_FLAGS | {a for a in args if PGREP_VALUE_CLUSTER.match(a)}
+    flags, positional = split_flags(args, value_flags)
+    if "--" in args and not positional and args.index("--") + 1 < len(args):
+        positional = [args[args.index("--") + 1]]
+    if not positional:
+        return None
+    return positional[0], flags
+
+
+def regex_affordable(pattern: str, text_len: int) -> bool:
+    """True when re.search of this pattern over text_len characters cannot blow up: no alternation, at most one group
+    and none with a quantifier in it or after it, few `?`, and at most one unbounded repeat (`.*`) on a short text.
+    Then the cost is O(len(pattern) * n), or O(n^2) with one repeat and n <= MAX_BACKTRACK_TEXT. O(len(pattern))."""
+    repeats = len(re.findall(r"[*+{]", pattern))
+    if len(pattern) > MAX_PATTERN_CHARS or pattern.count("?") > MAX_OPTIONAL or ERE_UNSAFE.search(pattern):
+        return False
+    if "|" in pattern or pattern.count("(") > 1 or re.search(r"\([^)]*[*+?{]", pattern):
+        return False
+    return repeats == 0 or (repeats == 1 and text_len <= MAX_BACKTRACK_TEXT)
+
+
+def pattern_matches(pattern: str, text: str, ignore_case: bool, exact: bool) -> bool:
+    """Would pgrep -f's extended regular expression find this text? Python's re approximates ERE; a pattern it
+    cannot read faithfully, or cannot afford, is compared as a literal substring instead. Linear in the text
+    when the pattern is unaffordable; see regex_affordable otherwise."""
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+    if regex_affordable(pattern, len(text)):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")  # a nested set like [[a]] warns: read it literally instead
+                regex = re.compile(pattern, flags)
+            return bool(regex.fullmatch(text) if exact else regex.search(text))
+        except (re.error, Warning, OverflowError, RecursionError):
+            pass
+    return (pattern.lower() in text.lower()) if ignore_case else pattern in text
+
+
+def self_match_reason(key: str, args, command: str, in_loop: bool):
+    """Deny text when `pgrep -f` or `pkill -f` has a pattern the calling shell's own command line matches (that
+    command line holds the whole command), else None. A one-shot pgrep (not inside a while/until loop) is allowed:
+    its match only adds one line of output; a pkill never is, it kills its own shell. -x with -f must match the
+    whole line, so it is fullmatched. O(len(args) + cost of pattern_matches)."""
+    request = pgrep_request(args)
+    if request is None or not (in_loop or key == "pkill"):
+        return None
+    pattern, flags = request
+
+    def has(letter, long_name):
+        return any(flag_matches(f"-{letter}", t) or t == long_name for t in flags)
+
+    if not has("f", "--full") or has("v", "--inverse") or EXPANSION.search(pattern):
+        return None
+    pattern = pattern.replace(SQ_DOLLAR, "$")
+    if not pattern_matches(pattern, command, has("i", "--ignore-case"), has("x", "--exact")):
+        return None
+    shown = json.dumps(pattern if len(pattern) <= 60 else pattern[:60] + "...", ensure_ascii=False)
+    hint = f"[{pattern[0]}]{pattern[1:]}" if pattern[:1].isalnum() else "[v]ite"
+    bracket = f"the bracket trick ({hint})"
+    if key == "pkill":
+        return (f"crew-guard: pkill -f {shown} also matches this command's own shell and would kill it. "
+                f"Use {bracket}, or stop it by a numeric pid you printed first (echo $!; kill <pid>).")
+    return (f"crew-guard: this wait never ends: pgrep -f {shown} also matches this command's own shell. "
+            f"Poll the pid (kill -0 <pid>, a number you printed first), a file the job writes, or use {bracket}; "
+            f"and wrap waits in timeout <seconds>.")
+
+
+class Loop:
+    """A shell loop being read: while/until polls, for/select are bounded by their word list."""
+    __slots__ = ("kind", "sleeps", "bounded", "header")
+
+    def __init__(self, kind: str):
+        self.kind, self.sleeps, self.bounded, self.header = kind, False, False, True
+
+
+def note_command(loops, command) -> None:
+    """Record what one command inside open loops means for them: sleep, break/exit, a limit in the condition.
+    O(len(command) + len(loops))."""
+    if not command or not loops:
+        return
+    prog = os.path.basename(command[0]).lower()
+    if prog == "sleep":
+        for loop in loops:
+            loop.sleeps = True
+    elif prog == "break":
+        loops[-1].bounded = True
+    elif prog in ("exit", "return"):
+        for loop in loops:
+            loop.bounded = True
+    if loops[-1].header and (prog == "read" or COUNTER_OPS & set(command) or any("SECONDS" in w for w in command)
+                             or (prog == "kill" and "-0" in command[1:])):
+        loops[-1].bounded = True  # while read, a counter or deadline test, or polling a pid that will exit
+
+
+def read_loops(commands):
+    """(whether a while/until loop that sleeps has nothing bounding it, per command whether it sits inside a while or
+    until loop, condition or body). Bounded means a break or exit, a counter or deadline in the condition, `while
+    read`, or polling a pid with kill -0. `commands` are the words of each simple command in order; nesting is
+    tracked with a stack. One pass: O(total words) time, O(nesting + commands) space."""
+    loops, never_ends, inside = [], False, []
+    for words in commands:
+        words = drop_assignments(words)
+        while words:
+            head = words[0]
+            if head in PLAIN_KEYWORDS:
+                words = words[1:]
+            elif head == "do":
+                if loops:
+                    loops[-1].header = False
+                words = words[1:]
+            elif head == "done":
+                loop = loops.pop() if loops else None
+                never_ends = never_ends or bool(loop and loop.kind in POLL_LOOPS and loop.sleeps and not loop.bounded)
+                words = words[1:]
+            elif head in LOOP_STARTS:
+                loops.append(Loop(head))
+                words = words[1:] if head in POLL_LOOPS else []  # a for list is not a command
+            else:
+                break
+        inside.append(any(loop.kind in POLL_LOOPS for loop in loops))
+        note_command(loops, unwrap_command(words)[0])
+    return never_ends, inside
+
+
+def bounded_consumer(command) -> bool:
+    """The reader at the end of a pipe that ends it: head, grep -q or -m."""
+    prog = os.path.basename(command[0]).lower() if command else ""
+    stops = any(flag_matches("-q", a) or flag_matches("-m", a) or a in ("--quiet", "--silent") or a.startswith("--max-count")
+                for a in command[1:])
+    return prog == "head" or (prog in GREPS and stops)
+
+
+def endless_reason(command, successor):
+    """Deny text for a command that never ends by itself, else None. `successor` is the command the pipe feeds, if
+    any. tail -f needs --pid or a reader that ends; sleep infinity; watch without an exit option; yes with no
+    reader. O(len(command))."""
+    prog = os.path.basename(command[0]).lower() if command else ""
+    args = command[1:]
+    if prog == "tail" and any(a == "--follow" or a.startswith("--follow=") or (
+            not a.startswith("--") and FOLLOW_SHORT.match(a)) for a in args):
+        if any(a == "--pid" or a.startswith("--pid=") for a in args) or (successor and bounded_consumer(successor)):
+            return None
+        return ("crew-guard: tail -f never ends on its own. Use timeout <seconds> tail -f, tail --pid=<pid> -f, "
+                "or tail -n to read once.")
+    if prog == "sleep" and any(a.lower() in ("infinity", "inf") for a in args):
+        return "crew-guard: sleep infinity never ends. Sleep a bounded time, or wrap the wait in timeout <seconds>."
+    watch_options = args[:len(args) - len(skip_options(args, WATCH_VALUE_OPTS))]
+    if prog == "watch" and not any(flag_matches("-g", a) or flag_matches("-e", a) or a.split("=")[0] in WATCH_EXITS
+                                   for a in watch_options):
+        return ("crew-guard: watch never ends on its own. Run the command once, loop with a counter, or add "
+                "timeout <seconds>.")
+    if prog == "yes" and successor is None:
+        return "crew-guard: yes with no reader never ends. Pipe it into the command that stops it, or use timeout <seconds>."
+    return None
+
+
+class RunawayScan:
+    """What one tool command shares across its nested texts: the whole command and the pgrep/pkill count."""
+    __slots__ = ("full", "pgreps")
+
+    def __init__(self, full: str):
+        self.full, self.pgreps = full, 0
+
+
+def scan_runaway(text: str, scan: RunawayScan, depth: int, timed: bool = False, in_loop: bool = False):
+    """The first runaway reason in `text` and the commands it runs (sh -c, eval, $(...)), else None. `scan.full` is
+    the whole tool command: a shell's own command line holds all of it, which is what pgrep -f searches. A `timed`
+    text runs under timeout: only a self-matching pgrep/pkill is still checked. `in_loop` is true when the text runs
+    inside a while/until loop of its parent. More than MAX_PGREP_CHECKS pgrep/pkill calls in one command is denied
+    (each pattern is matched over the whole command). Per level one lex and one pass over the segments, O(n);
+    RUNAWAY_MAX_DEPTH levels at most."""
+    if depth > RUNAWAY_MAX_DEPTH:
+        return None
+    segments, nested = Lexer(text.replace(SQ_DOLLAR, "$")).run()
+    commands = [unwrap_command(seg.words) for seg in segments]
+    never_ends, inside = read_loops(seg.words for seg in segments)
+    looping = in_loop or any(inside)  # a $(...) belongs to some segment: assume the loop one
+    payloads = [(inner, False, looping) for inner in nested]
+    for index, (words, wrapped) in enumerate(commands):
+        key = os.path.basename(words[0]).lower() if words else ""
+        args = words[1:]
+        reason = None
+        if key in ("pgrep", "pkill"):
+            scan.pgreps += 1
+            if scan.pgreps > MAX_PGREP_CHECKS:
+                return TOO_COMPLEX
+            reason = self_match_reason(key, args, scan.full, in_loop or inside[index])
+        if not (timed or wrapped or reason):
+            follower = commands[index + 1][0] if index + 1 < len(segments) and segments[index + 1].piped else None
+            reason = endless_reason(words, follower)
+        if reason:
+            return reason
+        payload = " ".join(args) if key == "eval" else shell_payload(args) if key in SHELLS else None
+        if payload:
+            payloads.append((payload, timed or wrapped, in_loop or inside[index]))
+    if never_ends and not timed and not ARITHMETIC_LOOP.search(text):
+        return ("crew-guard: this poll loop has no bound: a while/until loop that sleeps runs forever when its "
+                "condition never turns true. Wrap it in timeout <seconds> (timeout 600 bash -c '...'), count the "
+                "attempts and break, or poll a pid with kill -0 <pid> (a number you printed first).")
+    for inner, inner_timed, inner_loop in payloads:
+        reason = scan_runaway(inner, scan, depth + 1, inner_timed, inner_loop)
+        if reason:
+            return reason
+    return None
+
+
+def runaway_reason(tool_name, tool_input):
+    """Deny text for a Bash command that would never end, else None. Never fails open on its own errors: a command
+    it cannot read is left to the normal classification, which denies what it cannot parse."""
+    command = tool_input.get("command") if tool_name == "Bash" and isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or len(command) > MAX_COMMAND_CHARS:
+        return None
+    try:
+        reason = scan_runaway(command, RunawayScan(command), 0)
+    except (ParseError, ValueError, RecursionError):
+        return None
+    return reason + EVERY_MODE if reason else None
+
+
+# ---------------------------------------------------------------- stopping your own processes
+
+# `kill -0 <pid>` sends no signal, and a plain stop signal sent to processes the session itself started is what an
+# agent needs to clean up (and what the runaway check tells it to do). Both are a read, only when every word is a
+# literal number or signal name written in the command (see kill_is_harmless). Everything else about kill,
+# pkill, and killall stays whatever the catalog says (change). A process counts as the session's own when it is a
+# descendant of a Bash-tool shell that is a direct child of the process running this hook (Claude Code): never the
+# runner itself, an MCP server, or any other child of it. Anything unreadable or unresolvable is not the session's own.
+STOP_SIGNALS = {"TERM", "INT", "HUP", "KILL", "1", "2", "9", "15"}  # plus no signal option at all (TERM)
+SIGNAL_SPEC = re.compile(r"^-[0-9A-Za-z+]+$")
+NUMBER = re.compile(r"^[0-9]+$")
+DIGITS = re.compile(r"^-?[0-9]+$")
+PID = re.compile(r"^[1-9][0-9]*$")  # canonical decimal: no sign, no leading zero, no base prefix
+GROUP = re.compile(r"^-(?:[2-9]|[1-9][0-9]+)$")  # -1 is every process, not group 1
+SNAPSHOT_SHELL = re.compile(r"^\S+((?:\s+-[A-Za-z]+)+)\s+source\s+(\S+)")  # sh -c source <snapshot> ...: a Bash call's shell
+MAX_ANCESTORS = 64  # a process tree deeper than this is not walked: not the session's own
+MAX_KILL_TARGETS = 256
+PROCESS_CACHE_S = 2.0  # the hook is one process per tool call; the cache only keeps one command's kills to one scan
+PS_PATH = "/bin/ps"  # not looked up on PATH
+PS_COLUMNS = "pid=,ppid=,pgid=,command="
+PS_TIMEOUT_S = 5
+PROC_COMMAND_BYTES = 4096
+
+
+class Processes:
+    """A snapshot of the process table: pid -> (ppid, pgid, command), and the pids of each process group."""
+    __slots__ = ("procs", "groups")
+
+    def __init__(self, procs):
+        self.procs = procs
+        self.groups = {}
+        for pid, (_, pgid, _) in procs.items():
+            self.groups.setdefault(pgid, []).append(pid)
+
+
+_PROCESS_CACHE = {}
+
+
+def parse_proc_stat(text: str):
+    """(ppid, pgid) from /proc/<pid>/stat, whose second field is a command name that may hold spaces and
+    parentheses, so the fields are counted from the last ')'. O(len(text))."""
+    fields = text[text.rindex(")") + 2:].split()
+    return int(fields[1]), int(fields[2])
+
+
+def read_proc_table() -> dict:
+    """{pid: (ppid, pgid, command)} from /proc. One pass over the entries; O(P) for P processes."""
+    table = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as stat:
+                ppid, pgid = parse_proc_stat(stat.read())
+            with open(f"/proc/{name}/cmdline", "rb") as raw:
+                command = raw.read(PROC_COMMAND_BYTES).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (OSError, ValueError, IndexError):
+            continue  # the process ended while it was read
+        table[int(name)] = (ppid, pgid, command)
+    return table
+
+
+def parse_ps_table(text: str) -> dict:
+    """{pid: (ppid, pgid, command)} from `ps -axo pid=,ppid=,pgid=,command=` (macOS and other systems without
+    /proc). Lines that do not parse are skipped. O(len(text))."""
+    table = {}
+    for line in text.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and all(NUMBER.match(p) for p in parts[:3]):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]), parts[3] if len(parts) == 4 else "")
+    return table
+
+
+def read_process_table() -> dict:
+    """The process table, or {} when it cannot be read (then nothing is the session's own)."""
+    try:
+        if os.path.isdir("/proc/self"):
+            return read_proc_table()
+        done = subprocess.run([PS_PATH, "-axo", PS_COLUMNS], capture_output=True, text=True, timeout=PS_TIMEOUT_S, check=True)
+        return parse_ps_table(done.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def process_snapshot() -> Processes:
+    now = time.monotonic()
+    if not _PROCESS_CACHE or now - _PROCESS_CACHE["at"] > PROCESS_CACHE_S:
+        _PROCESS_CACHE.update(at=now, snapshot=Processes(read_process_table()))
+    return _PROCESS_CACHE["snapshot"]
+
+
+def hook_pid() -> int:
+    return os.getpid()
+
+
+def is_shell_wrapper(command: str) -> bool:
+    """`sh -c ...`: the shell a hook command line runs through. O(len(command))."""
+    words = command.split()
+    return bool(words) and os.path.basename(words[0]).lower() in SHELLS and shell_payload(words[1:]) is not None
+
+
+def is_session_shell(command: str) -> bool:
+    """The shell Claude Code starts for a Bash call: `<shell> -c source <config dir>/shell-snapshots/snapshot-... `.
+    A hook or MCP launcher that merely has `sh -c` and `eval` in its line is not one. O(len(command))."""
+    found = SNAPSHOT_SHELL.match(command)
+    if not found or "c" not in found.group(1) or not is_shell_wrapper(command):
+        return False
+    snapshot = os.path.normpath(os.path.expanduser(found.group(2).strip("'\"")))
+    return snapshot.startswith(os.path.join(os.path.normpath(str(config_dir(_ENV))), "shell-snapshots", "snapshot-"))
+
+
+def runner_pid(snapshot: Processes):
+    """The process that runs this hook: the nearest ancestor that is not an `sh -c` wrapper. None when the chain
+    cannot be read. O(MAX_ANCESTORS)."""
+    pid = hook_pid()
+    for _ in range(MAX_ANCESTORS):
+        entry = snapshot.procs.get(pid)
+        parent = snapshot.procs.get(entry[0]) if entry else None
+        if parent is None or entry[0] <= 1:
+            return None
+        pid = entry[0]
+        if not is_shell_wrapper(parent[2]):
+            return pid
+    return None
+
+
+def is_own_process(pid: int, root: int, snapshot: Processes) -> bool:
+    """True when pid is below `root` through a Bash-tool shell that is a direct child of it. O(MAX_ANCESTORS)."""
+    if pid <= 1 or pid == root:
+        return False
+    child = pid
+    for _ in range(MAX_ANCESTORS):
+        entry = snapshot.procs.get(child)
+        if entry is None:
+            return False
+        if entry[0] == root:
+            return is_session_shell(entry[2])
+        child = entry[0]
+    return False
+
+
+def kill_request(args):
+    """(signal name or number, upper case without SIG, or None for the default; targets), or None when the call is
+    not in a plain form: a second option, or a dash word before `--`, could be read as another signal. O(len(args))."""
+    signal, rest = None, list(args)
+    if rest[:1] in (["-s"], ["-n"], ["--signal"]) and len(rest) > 1:
+        signal, rest = rest[1], rest[2:]
+    elif rest and rest[0].startswith("--signal="):
+        signal, rest = rest[0].split("=", 1)[1], rest[1:]
+    elif rest and SIGNAL_SPEC.match(rest[0]):
+        signal, rest = rest[0][1:], rest[1:]
+    if signal is not None:
+        signal = signal.upper()
+        signal = signal[3:] if signal.startswith("SIG") else signal
+    targets = rest[1:] if rest[:1] == ["--"] else [t for t in rest if not t.startswith("-")]
+    if not targets or len(targets) > MAX_KILL_TARGETS or (rest[:1] != ["--"] and len(targets) != len(rest)):
+        return None
+    return signal, targets
+
+
+def written_plain(args, seg: Segment) -> bool:
+    """True when every word of args was written in the command as bare letters, digits, "+", "=", or "-": no
+    quote, escape, `$`, backtick, brace, or glob, so the shell passes exactly the text the guard read. The words
+    are the tail of the segment's words; the guard's variable resolution never counts. O(len(args))."""
+    n = len(args)
+    return 0 < n <= len(seg.words) and seg.words[len(seg.words) - n:] == args and all(seg.plain[len(seg.plain) - n:])
+
+
+def kill_is_harmless(args, seg: Segment) -> bool:
+    """True for `kill -0 <pid>...` (no signal is sent), and for `kill [-TERM|-INT|-HUP|-KILL|-1|-2|-9|-15] <pid>...`
+    when every pid, or every member of every process group `-- -<pgid>`, is the session's own process (see above).
+    Every word must be a plain literal in the raw command, so `$pid`, `"$pid"`, `${pid:=1}`, `$((300+11))`, a command
+    substitution, or a variable set earlier in the same command are never harmless: the shell can pass something
+    else, even an option that changes the signal. Print the pid first, then kill it by number. Fails closed.
+    O(targets * MAX_ANCESTORS + P) once per command for P processes."""
+    request = kill_request(args)
+    if request is None or not written_plain(args, seg):
+        return False
+    signal, targets = request
+    if not all(DIGITS.match(t) for t in targets):
+        return False
+    if signal == "0":
+        return True
+    if signal is not None and signal not in STOP_SIGNALS:
+        return False
+    if not all(PID.match(t) or GROUP.match(t) for t in targets):
+        return False
+    snapshot = process_snapshot()
+    root = runner_pid(snapshot)
+    if root is None:
+        return False
+    for target in set(targets):
+        pids = snapshot.groups.get(int(target[1:]), []) if target.startswith("-") else [int(target)]
+        if not pids or not all(is_own_process(pid, root, snapshot) for pid in pids):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------- other tools
@@ -1490,7 +2386,20 @@ def normalized(path) -> str:
 
 
 def edit_class(path) -> str:
-    """Edits to the mode, the guard's own folder, or settings files."""
+    """Edits to the mode, the guard's own folder, or settings files, judged for the path as given and for where it really
+    leads (a link into the guard's folder is the same file). The runtime folder, claude-crew.local.json, and decide.json
+    are locked, denied in every mode: Claude changes them only through `ccrew` commands."""
+    classes = [path_edit_class(path)]
+    try:
+        real = os.path.realpath(os.path.expanduser(str(path)))
+    except (OSError, ValueError):
+        real = None
+    if real and real != str(path):
+        classes.append(path_edit_class(real))
+    return worst(classes)
+
+
+def path_edit_class(path) -> str:
     norm = normalized(path)
     if not norm:
         return "unknown"
@@ -1498,10 +2407,10 @@ def edit_class(path) -> str:
     name, parent = parts[-1], parts[-2] if len(parts) > 1 else ""
     grandparent = parts[-3] if len(parts) > 2 else ""
     if name == "claude-crew.local.json" or "/.claude/claude-crew/" in norm + "/":
-        return "secret"
+        return "locked"
     if parent == "claude-crew" and (name in RUNTIME_FILES or grandparent == ".claude"
                                     or os.path.exists(os.path.join(os.path.dirname(str(path)), "crew_guard.py"))):
-        return "secret"
+        return "locked"
     if name == "managed-settings.json":
         return "change"
     if name in ("settings.json", "settings.local.json"):
@@ -1574,22 +2483,103 @@ def config_dir(env: dict) -> Path:
     return Path(home) / ".claude"
 
 
-def resolve_mode(env: dict, cwd: str):
+def project_key(env: dict, cwd: str) -> str:
+    """The key of this project in the user's own config: the real path of the nearest folder with `.git`, from
+    CLAUDE_PROJECT_DIR (else cwd) upward; else of the nearest folder with `.claude` other than the user's config folder;
+    else of the starting folder. A link and its target are one project. O(depth) stat calls."""
+    start = Path(os.path.realpath(env.get("CLAUDE_PROJECT_DIR") or cwd or "."))
+    folders = [start] + list(start.parents)
+    for folder in folders:
+        if os.path.lexists(folder / ".git"):
+            return str(folder)
+    config = os.path.realpath(config_dir(env))
+    for folder in folders:
+        if (folder / ".claude").is_dir() and os.path.realpath(folder / ".claude") != config:
+            return str(folder)
+    return str(start)
+
+
+def read_mode_object(path: Path):
+    """(the JSON object in a mode file or None, a warning or None). Unreadable or not an object: (None, warning)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return None, f"crew-guard: {path} is unreadable ({exc.__class__.__name__}); using strict. Fix it with `ccrew mode`."
+    if not isinstance(data, dict):
+        return None, f"crew-guard: {path} has no valid mode (strict, ask, or yolo); using strict. Fix it with `ccrew mode`."
+    return data, None
+
+
+def global_mode(env: dict, cwd: str):
+    """(mode, source, warning, file) from the user's config alone: this project's entry in mode.json (`projects`, keyed by
+    project root), else mode.json's own mode, else strict. Invalid content gives strict and a warning."""
+    path = config_dir(env) / GLOBAL_MODE_FILE
+    if not os.path.lexists(path):
+        return DEFAULT_MODE, "default", None, None
+    data, warning = read_mode_object(path)
+    if data is None:
+        return DEFAULT_MODE, "global", warning, path
+    invalid = f"crew-guard: {path} has no valid mode (strict, ask, or yolo); using strict. Fix it with `ccrew mode`."
+    projects = data.get("projects")
+    entry = projects.get(project_key(env, cwd)) if isinstance(projects, dict) else None
+    if isinstance(entry, dict) and "mode" in entry:
+        return (entry["mode"], "local", None, path) if entry["mode"] in MODES else (DEFAULT_MODE, "local", invalid, path)
+    if "mode" not in data and "projects" in data:
+        return DEFAULT_MODE, "default", None, None  # a file that only holds per-project entries
+    return (data["mode"], "global", None, path) if data.get("mode") in MODES else (DEFAULT_MODE, "global", invalid, path)
+
+
+def has_no_mode(path: Path) -> bool:
+    """True for a local file that only holds `ccrew decide` settings (a decide key, no mode key): the permission mode
+    then comes from the user's config. Any other file, readable or not, keeps its say."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "mode" not in data and "decide" in data
+
+
+def resolve_all(env: dict, cwd: str):
+    """(mode, source, warning, note). The user's config sets the mode; the project folder's claude-crew.local.json may
+    only tighten it, because a repository or an archive can write that file: a mode stricter than the config's is
+    honoured (an unreadable file counts as strict), anything else is ignored and `note` says so."""
+    mode, source, warning, file = global_mode(env, cwd)
     local = find_local(env, cwd)
-    if local is not None:
-        mode, warning = read_mode_file(local)
-        return mode, "local", warning
-    global_file = config_dir(env) / GLOBAL_MODE_FILE
-    if os.path.lexists(global_file):
-        mode, warning = read_mode_file(global_file)
-        return mode, "global", warning
-    return DEFAULT_MODE, "default", None
+    if local is None or has_no_mode(local):
+        return mode, source, warning, None
+    local_mode, local_warning = read_mode_file(local)
+    if MODE_RANK[local_mode] < MODE_RANK[mode]:
+        return local_mode, "local", local_warning or warning, None
+    note = None
+    if MODE_RANK[local_mode] > MODE_RANK[mode]:
+        note = (f"crew-guard: {local} says {local_mode}, which is looser than the {mode} your config sets here, so it is "
+                f"ignored (a project folder can be written by a repository). To use {local_mode} here, run "
+                f"`ccrew mode {local_mode} --local` yourself.")
+    return mode, source, local_warning or warning, note
+
+
+def resolve_mode(env: dict, cwd: str):
+    mode, source, warning, _ = resolve_all(env, cwd)
+    return mode, source, warning
 
 
 # ---------------------------------------------------------------- hook entry point
 
-def reason_for(mode: str, source: str, cls: str, decision: str) -> str:
+def reason_for(mode: str, source: str, cls: str, decision: str, note: str = None) -> str:
+    """The reason shown with a deny or an ask; `note` (a project file ignored for being looser) is added to it."""
+    text = reason_text(mode, source, cls, decision)
+    return f"{text} {note}" if note and decision in ("deny", "ask") else text
+
+
+def reason_text(mode: str, source: str, cls: str, decision: str) -> str:
     where = {"local": "this project", "global": "global", "default": "default"}[source]
+    if cls == "locked" and _LOCK_BY_VARIABLE:
+        return ("crew-guard: this command names claude-crew's config or runtime through a variable, a glob, or an expansion "
+                "the guard cannot resolve, so it is blocked in every mode. Write the value literally (the real path of the "
+                "file) and it is judged by what it is.")
+    if cls == "locked":
+        return ("crew-guard: only the user can add a standing approval, in every mode. Do not work around it or write the "
+                "decision files yourself; the user adds one by typing `! ccrew decide approve \"<text>\" --local|--global`.")
     if decision == "deny":
         return (f"crew-guard: {mode} mode ({where}) blocks this {cls} operation. Do not work around it; "
                 f"only the user can change the mode, with `ccrew mode <strict|ask|yolo> --local|--global`. "
@@ -1616,19 +2606,23 @@ def run(stdin_text: str, env: dict):
             raise ValueError("not an object")
     except ValueError:
         return output("deny", "crew-guard: the hook input is not valid JSON, so the call is blocked."), 0
-    global _CURRENT_MODE, _CWD
+    global _CURRENT_MODE, _CWD, _LOCK_BY_VARIABLE
     try:
+        _LOCK_BY_VARIABLE = False
         cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else env.get("PWD", "")
-        mode, source, warning = resolve_mode(env, cwd)
+        mode, source, warning, note = resolve_all(env, cwd)
         _CURRENT_MODE = mode
         _ENV.clear()
         _ENV.update(env)
         _CWD = cwd if isinstance(cwd, str) else ""
+        runaway = runaway_reason(data.get("tool_name"), data.get("tool_input"))  # every mode, yolo included
+        if runaway:
+            return output("deny", runaway, warning), 0
         cls = classify(data.get("tool_name"), data.get("tool_input"))
         decision = decide(mode, cls, data.get("permission_mode"))
         if decision is None and not warning:
             return "", 0
-        return output(decision, reason_for(mode, source, cls, decision) if decision else None, warning), 0
+        return output(decision, reason_for(mode, source, cls, decision, note) if decision else None, warning), 0
     except Exception as exc:  # fail closed: a guard bug must not let a call through
         return output("deny", f"crew-guard internal error ({exc.__class__.__name__}); the call is blocked. "
                               "Report it, or bypass hooks for one session with "

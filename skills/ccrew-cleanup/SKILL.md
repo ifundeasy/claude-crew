@@ -1,13 +1,14 @@
 ---
-name: workspace-cleanup
+name: ccrew-cleanup
 description: Free disk from build output, Go and Python caches, stale .cache scratch (reorganised; what the project needs stays), merged worktrees and branches, and unused Docker images, volumes, networks. Use on "cleanup", "free disk", or after a release.
 ---
 
-# Workspace cleanup
+# ccrew cleanup
 
 `ccrew cleanup` (or `python3 <runtime>/cleanup.py`) plans every removal, prints it, and acts only with `--apply`. `<runtime>` is `.claude/claude-crew/` in a project install, `<config>/claude-crew/` in a global one (`<config>` is `$CLAUDE_CONFIG_DIR` or `~/.claude`). Run it from the project root, or pass `--dir`.
 
 ## Rules
+- No runtime (neither `ccrew` on PATH nor `<runtime>/cleanup.py`; a plugin-only load has none): say so and point to the Install section of the claude-crew `README.md` (one prompt that runs `SETUP.md`). Do not emulate the tool by hand.
 - Dry run first, every time. Read every `remove`, `move`, and `clean` line before applying.
 - The user's request to clean up is the go for the default plan: regenerable output, stale scratch, merged worktrees and branches, dangling and superseded images, anonymous volumes, unused compose networks, old build cache. Ask in one batch, with a Recommendation, before the opt-ins: `--deps`, `--unused-images`, `--remove-volume NAME` (named volumes hold data), and `--keep-days` below 7.
 - Removal is final; nothing goes to trash. That is why the tool removes only what a build, a pull, or the tool itself recreates, plus `.cache/` scratch nobody named, touched, or kept.
@@ -22,7 +23,7 @@ description: Free disk from build output, Go and Python caches, stale .cache scr
 |---|---|---|
 | `worktrees` | Merged into the default branch (or same tree: squash merge), clean, unlocked, not in use, untouched for a day, inside the project; its branch too. Entries whose folder is gone are pruned, with their merged branch | Locked, in use, unmerged commits, uncommitted changes, ignored files that are not build output (a local `.env`, a database), touched within a day, outside the project. Any worktree outside `.cache/<YYYYMMDD>_worktrees/` is flagged |
 | `branches` | Local branches merged into the default branch | Default and protected names (`main`, `master`, `develop`, `release/*`, `hotfix/*`, `local/*` ...), checked-out branches, unmerged branches, every remote branch |
-| `build` | `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.egg-info`, `.tox`, `.next`, `.turbo`, coverage files, Go test binaries; `dist/`, `build/`, `target/`, `coverage/`, and Go binaries when git ignores them | Tracked files, nested repositories, symlinks. Virtual environments and `node_modules` only with `--deps` |
+| `build` | `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `*.egg-info`, `.tox`, `.next`, `.turbo`, coverage files, Go test binaries, and similar tool caches; `dist/`, `build/`, `target/`, `coverage/`, other generated output folders, and Go binaries when git ignores them | Tracked files, nested repositories, symlinks. Virtual environments and `node_modules` only with `--deps` |
 | `cache` | `.cache/` entries untouched for `--keep-days` (7); empty folders. Entries untouched for a day and not named `<YYYYMMDD>_<topic>` are renamed into that layout | Named by a project file (tracked or untracked, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/` instructions), listed in `.cache/KEEP`, in use, holding worktrees, named like a credential or backup, holding a file named like a credential, a mount point, or a git clone (a repository with a remote: report-only, remove it by hand once pushed), recent |
 | `lang` | Go build cache over `--go-cache-limit` (5 GiB) when no Go build runs, golangci-lint cache, unused uv entries, pip cache, unreferenced pnpm packages. Each tool runs from the filesystem root with its cache folder passed explicitly and printed, so a project's config cannot point it elsewhere | Go module cache (only with `--deps`), npm cache (reported), a uv folder without `CACHEDIR.TAG`, anything whose tool is running |
 | `docker` | Dangling images; tags older than the newest `--keep-tags` (2) of a repository and older than a day; exited testcontainers; anonymous volumes; compose networks; build cache unused for 24 h | Images any container uses, newest tags, images this project's files pin, named volumes, hand-made networks, stopped containers, remote engines |

@@ -101,7 +101,7 @@ class Mode(Base):
         code, out, _ = self.run_ccrew("mode", "yolo", "--global")
         self.assertEqual(code, 0)
         self.assertIn("This project still uses ask", out)
-        self.assertIn("Other projects without a local mode use yolo.", out)
+        self.assertIn("Other projects use yolo where nothing else says otherwise.", out)
 
     def test_local_beats_global_in_both_directions(self):
         for local, global_, expected in (("yolo", "strict", "yolo"), ("strict", "yolo", "strict"), ("ask", "yolo", "ask")):
@@ -110,6 +110,66 @@ class Mode(Base):
                 self.run_ccrew("mode", local, "--local")
                 code, out, _ = self.run_ccrew("mode")
                 self.assertIn(f"Mode: {expected} (this project", out)
+
+    def mode_json(self) -> dict:
+        return json.loads((self.config / "claude-crew/mode.json").read_text())
+
+    def test_a_looser_or_equal_local_mode_is_kept_in_your_config_not_in_the_project(self):
+        for mode in ("strict", "ask", "yolo"):
+            with self.subTest(mode=mode):
+                shutil.rmtree(self.config / "claude-crew", ignore_errors=True)
+                code, out, _ = self.run_ccrew("mode", mode, "--local")
+                self.assertEqual(code, 0)
+                self.assertFalse((self.proj / ".claude/claude-crew.local.json").exists())
+                entry = self.mode_json()["projects"][os.path.realpath(self.proj)]
+                self.assertEqual((entry["mode"], entry["set_by"]), (mode, "ccrew"))
+                self.assertIn("in your config", out)
+                self.assertIn(f"Mode: {mode} (this project: {self.config / 'claude-crew/mode.json'})", self.run_ccrew("mode")[1])
+
+    def test_a_stricter_local_mode_still_goes_to_the_project_file(self):
+        self.run_ccrew("mode", "yolo", "--global")
+        for mode in ("ask", "strict"):
+            code, out, _ = self.run_ccrew("mode", mode, "--local")
+            self.assertEqual(json.loads((self.proj / ".claude/claude-crew.local.json").read_text())["mode"], mode)
+            self.assertIn(f"Mode: {mode} (this project: {self.proj / '.claude/claude-crew.local.json'})", self.run_ccrew("mode")[1])
+        self.assertNotIn("projects", self.mode_json())
+
+    def test_global_and_project_settings_keep_each_other(self):
+        self.run_ccrew("mode", "yolo", "--local")
+        self.run_ccrew("mode", "ask", "--global")
+        data = self.mode_json()
+        self.assertEqual((data["mode"], data["projects"][os.path.realpath(self.proj)]["mode"]), ("ask", "yolo"))
+        self.run_ccrew("mode", "strict", "--local")  # stricter than the yolo entry that applies here: the project file
+        self.assertEqual(json.loads((self.proj / ".claude/claude-crew.local.json").read_text())["mode"], "strict")
+        self.assertEqual(self.mode_json()["projects"][os.path.realpath(self.proj)]["mode"], "yolo")  # the entry stays
+
+    def test_other_projects_do_not_inherit_a_project_entry(self):
+        self.run_ccrew("mode", "yolo", "--local")
+        other = self.tmp / "other"
+        other.mkdir()
+        subprocess.run([GIT, "init", "-q", str(other)], check=True)
+        os.chdir(other)
+        self.assertIn("Mode: strict (no mode file, so the default)", self.run_ccrew("mode")[1])
+
+    def test_a_looser_project_file_is_ignored_and_the_status_says_so(self):
+        path = self.proj / ".claude/claude-crew.local.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"mode": "yolo"}))  # what a cloned repository can ship
+        for argv in (("mode",), ("status",)):
+            with self.subTest(argv=argv):
+                code, out, _ = self.run_ccrew(*argv)
+                self.assertIn("Mode: strict (no mode file, so the default)", out)
+                self.assertIn("says yolo, which is looser than the strict your config sets here, so it is ignored", out)
+                self.assertIn("ccrew mode yolo --local", out)
+        self.run_ccrew("mode", "yolo", "--local")  # the user's own decision, kept in the config
+        self.assertIn("Mode: yolo (this project", self.run_ccrew("mode")[1])
+
+    def test_doctor_shows_an_ignored_project_file(self):
+        self.register_guard()
+        path = self.proj / ".claude/claude-crew.local.json"
+        path.write_text(json.dumps({"mode": "ask"}))
+        code, out, _ = self.run_ccrew("doctor")
+        self.assertIn("is looser than", out)
 
     def test_scope_is_required_and_exclusive(self):
         for argv in (("mode", "ask"), ("mode", "ask", "--local", "--global"), ("mode", "--local")):
@@ -124,8 +184,9 @@ class Mode(Base):
 
     def test_local_file_is_excluded_from_git_once(self):
         self.git_init()
-        self.run_ccrew("mode", "ask", "--local")
-        self.run_ccrew("mode", "yolo", "--local")
+        self.run_ccrew("mode", "ask", "--global")
+        self.run_ccrew("mode", "strict", "--local")
+        self.run_ccrew("mode", "strict", "--local")
         exclude = (self.proj / ".git/info/exclude").read_text()
         self.assertEqual(exclude.count(".claude/claude-crew.local.json"), 1)
         ignored = subprocess.run([GIT, "-C", str(self.proj), "check-ignore", "-q", ".claude/claude-crew.local.json"])
@@ -136,9 +197,13 @@ class Mode(Base):
         sub = self.proj / "a/b"
         sub.mkdir(parents=True)
         os.chdir(sub)
-        self.run_ccrew("mode", "ask", "--local")
+        self.run_ccrew("mode", "ask", "--global")
+        self.run_ccrew("mode", "strict", "--local")
         self.assertTrue((self.proj / ".claude/claude-crew.local.json").is_file())
         self.assertFalse((sub / ".claude").exists())
+        self.run_ccrew("mode", "yolo", "--local")  # looser: kept in your config, keyed by the same project root
+        data = json.loads((self.config / "claude-crew/mode.json").read_text())
+        self.assertEqual(list(data["projects"]), [os.path.realpath(self.proj)])
 
     def test_warns_when_the_guard_is_not_registered(self):
         code, out, _ = self.run_ccrew("mode", "ask", "--local")

@@ -2,8 +2,9 @@
 """ccrew: switch and inspect claude-crew's permission mode, list the CLIs the guard knows, and check the guard.
 
     ccrew mode                              show the mode in effect here and where it comes from
-    ccrew mode strict|ask|yolo --local      set it for this project (.claude/claude-crew.local.json, git-ignored)
-    ccrew mode strict|ask|yolo --global     set it for every project without a local mode
+    ccrew mode strict|ask|yolo --local      set it for this project: kept in your config (mode.json, keyed by project root),
+                                            or in .claude/claude-crew.local.json when it is stricter than your config's mode
+    ccrew mode strict|ask|yolo --global     set it for every project (your config's mode.json)
     ccrew status                            mode, guard registration, detected CLIs
     ccrew detect [--json]                   catalog CLIs found on PATH
     ccrew doctor                            check the guard end to end; exit 1 on a problem
@@ -15,10 +16,15 @@
                                             language caches, unused Docker objects (dry run without --apply)
     ccrew progress [ID] [--dir DIR] [--json]  read-only roll-up of the project plan: milestones, programs, progress
                                             bars, estimates, what is in flight (git cross-check)
+    ccrew decide [status] [--json]          the decision mode (ask or auto) and the standing approvals
+    ccrew decide auto|ask --local|--global  set the decision mode; it never changes what the guard allows
+    ccrew decide approve "TEXT" --local|--global   add a standing approval (only you: run it as `! ccrew decide approve ...`)
+    ccrew decide revoke N|all --local|--global     remove standing approvals
     ccrew install-shim [--bin DIR]          put a `ccrew` command in ~/.local/bin
 
 The guard lets Claude tighten the mode but never loosen it: run a looser `ccrew mode` yourself, in a terminal or
-as `! ccrew mode ...` inside Claude Code. Standard library only; Python 3.8+.
+as `! ccrew mode ...` inside Claude Code. Claude can never add a standing approval: `ccrew decide approve` is yours.
+Standard library only; Python 3.8+.
 """
 from __future__ import annotations
 
@@ -105,26 +111,47 @@ def user_rules(project: Path, env: dict) -> list:
 
 def describe(project: Path) -> dict:
     env = session_env(project)
-    mode, source, warning = guard.resolve_mode(env, str(project))
+    mode, source, warning, ignored = guard.resolve_all(env, str(project))
     local = guard.find_local(env, str(project))
     global_file = guard.config_dir(env) / guard.GLOBAL_MODE_FILE
-    file = local if source == "local" else (global_file if source == "global" else None)
+    config_mode, config_source, _, config_file = guard.global_mode(env, str(project))
+    from_config = source == "global" or (source == "local" and config_source == "local" and mode == config_mode)
+    file = (config_file or global_file) if from_config else (local if source == "local" else None)
     return {"project": str(project), "mode": mode, "source": source, "file": str(file) if file else None,
-            "warning": warning, "global_file": str(global_file),
+            "warning": warning, "ignored": ignored, "global_file": str(global_file),
             "local_file": str(project / guard.LOCAL_MODE_FILE)}
 
 
 def print_mode(info: dict) -> None:
     where = {"local": "this project", "global": "global", "default": "no mode file, so the default"}[info["source"]]
     print(f"Mode: {info['mode']} ({where}{': ' + info['file'] if info['file'] else ''})")
-    if info["warning"]:
-        print(f"Warning: {info['warning']}")
+    for key in ("warning", "ignored"):
+        if info.get(key):
+            print(f"Warning: {info[key]}")
 
 
 def write_mode(path: Path, mode: str) -> None:
+    """Set the mode; other keys of the file (the `decide` settings of the local file) are kept."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_json(path) if path.exists() else None
+    body = dict(existing) if isinstance(existing, dict) else {}
+    body.update(mode=mode, set_by="ccrew", set_at=local_now())
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_project_mode(path: Path, key: str, mode: str) -> None:
+    """Store a mode for one project in the user's config (mode.json `projects`, keyed by project root); everything else in
+    the file, the global mode included, is kept. A file that cannot be read is replaced only when it holds no object."""
+    existing = load_json(path) if path.exists() else None
+    body = dict(existing) if isinstance(existing, dict) else {}
+    projects = dict(body["projects"]) if isinstance(body.get("projects"), dict) else {}
+    projects[key] = {"mode": mode, "set_by": "ccrew", "set_at": local_now()}
+    body["projects"] = projects
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"mode": mode, "set_by": "ccrew", "set_at": local_now()}, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -160,21 +187,29 @@ def cmd_mode(args) -> int:
         report_conflicts(project)
         return 0
     if args.local == args.global_:
-        print("Choose where the mode applies: --local (this project) or --global (every project without a local mode).",
+        print("Choose where the mode applies: --local (this project) or --global (every project).",
               file=sys.stderr)
         return 2
     env = session_env(project)
-    path = project / guard.LOCAL_MODE_FILE if args.local else guard.config_dir(env) / guard.GLOBAL_MODE_FILE
-    write_mode(path, args.mode)
-    print(f"Set {args.mode} {'for this project' if args.local else 'globally'}: {path}")
-    if args.local:
+    global_path = guard.config_dir(env) / guard.GLOBAL_MODE_FILE
+    key = guard.project_key(env, str(project))
+    if args.global_:
+        write_mode(global_path, args.mode)
+        print(f"Set {args.mode} globally: {global_path}")
+    elif guard.MODE_RANK[args.mode] < guard.MODE_RANK[guard.global_mode(env, str(project))[0]]:
+        path = project / guard.LOCAL_MODE_FILE  # stricter than your config: a project folder may only tighten
+        write_mode(path, args.mode)
+        print(f"Set {args.mode} for this project: {path}")
         note = ensure_ignored(project, guard.LOCAL_MODE_FILE.as_posix())
         if note:
             print(note)
+    else:
+        write_project_mode(global_path, key, args.mode)
+        print(f"Set {args.mode} for this project ({key}) in your config: {global_path}")
     info = describe(project)
     if info["mode"] != args.mode:
-        print(f"This project still uses {info['mode']} from {info['file']}: a local mode wins over the global one. "
-              f"Other projects without a local mode use {args.mode}.")
+        print(f"This project still uses {info['mode']} from {info['file']}, which wins here. "
+              f"Other projects use {args.mode} where nothing else says otherwise.")
     else:
         print_mode(info)
     if not guard_hooks(project, env):
@@ -353,6 +388,13 @@ def cmd_progress(args) -> int:
     return progress.main(list(args.rest))
 
 
+def cmd_decide(args) -> int:
+    """Pass-through to decide.py. Only reached for an argument list main() did not intercept, which never runs it."""
+    print("Usage: ccrew decide [status] [--json] | auto|ask --local|--global | approve \"TEXT\" --local|--global | "
+          "revoke N|all --local|--global (the subcommand comes first)", file=sys.stderr)
+    return 2
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="ccrew", description="claude-crew: permission mode, CLI detection, guard checks.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -377,6 +419,8 @@ def parse_args(argv):
     pr = sub.add_parser("progress", help="read-only roll-up of the project plan (see `ccrew progress --help`)",
                         add_help=False)
     pr.add_argument("rest", nargs=argparse.REMAINDER)
+    dc = sub.add_parser("decide", help="decision mode and standing approvals (see `ccrew decide --help`)", add_help=False)
+    dc.add_argument("rest", nargs=argparse.REMAINDER)
     i = sub.add_parser("install-shim", help="write a `ccrew` command")
     i.add_argument("--bin", default="~/.local/bin")
     return p.parse_args(argv)
@@ -388,9 +432,13 @@ def main(argv=None) -> int:
         return cmd_cleanup(argparse.Namespace(rest=argv[1:]))
     if argv[:1] == ["progress"]:  # same: `ccrew progress --json` must reach progress.py
         return cmd_progress(argparse.Namespace(rest=argv[1:]))
+    if argv[:1] == ["decide"]:  # the guard reads this first word: decide.py runs only when it is first
+        import decide  # noqa: E402  (next to this file)
+        return decide.main(argv[1:])
     args = parse_args(argv)
     handler = {"mode": cmd_mode, "status": cmd_status, "detect": cmd_detect, "doctor": cmd_doctor,
-               "install-shim": cmd_install_shim, "update": cmd_update, "sessions": cmd_sessions}[args.command]
+               "install-shim": cmd_install_shim, "update": cmd_update, "sessions": cmd_sessions,
+               "decide": cmd_decide}[args.command]
     return handler(args)
 
 
