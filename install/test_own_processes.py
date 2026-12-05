@@ -75,7 +75,7 @@ STOPPED = [
     "kill -s SIGINT 311", "kill --signal=INT 311", "kill --signal HUP 311", "kill --signal=15 311",
     "kill -- -300", "kill -TERM -- -300", "kill -9 -- -300 311", "kill -- -777",
     "kill 311 && echo stopped", "kill 311 || true", "kill 311; kill 312", "kill 311 2>/dev/null", "echo a\nkill 311",
-    "X=1 kill 311", "nohup kill 311", "timeout 5 kill 311", "nice kill 311", "bash -c 'kill 311'", "echo $(kill 311)",
+    "X=1 kill 311", "bash -c 'kill 311'", "echo $(kill 311)",
     "kill 311 | cat", "(kill 311)", "{ kill 311; }", "if kill 311; then echo ok; fi", "kill 311 312 311 312",
 ]
 # Not the session's own, or not a plain stop: every one stays a change.
@@ -377,6 +377,62 @@ class SnapshotTests(ProcessTableCase):
         for command in ("kill 1", "kill 0", "kill -- -1", "kill -- -0", "kill -TERM 1 2"):
             with self.subTest(command=command):
                 self.assertEqual(guard.classify_bash(command), "change")
+
+
+# K-3: a kill that runs under a program that passes arguments through (xargs appends the targets it reads from stdin, find
+# -exec appends file names, a wrapper changes who runs it) is never the fast path: the guard cannot see the final argv.
+PASSED_THROUGH = [
+    "echo -- -1 | xargs kill -TERM 311", "xargs kill 311", "echo -- -1 | xargs kill -0 311", "echo 9 | xargs kill -TERM 311",
+    "echo -- -1 | xargs -n1 kill -TERM 311", "xargs -r kill -TERM 311", "printf '%s\\n' -1 | xargs -0 kill 311",
+    "find . -exec kill 311 \\;", "find . -execdir kill 311 \\;", "find . -exec kill -TERM 311 {} +", "find /proc -maxdepth 1 -exec kill 311 {} \\;",
+    "parallel kill ::: 311", "parallel kill -TERM ::: 311", "echo -1 | parallel kill 311", "parallel -j1 kill -0 ::: 311",
+    "env kill 311", "env -i kill -TERM 311", "nice kill 311", "nice -n 5 kill 311", "timeout 5 kill 311", "timeout -k 1 5 kill -TERM 311",
+    "nohup kill 311", "nohup kill -0 311", "stdbuf -o0 kill 311", "command kill 311", "builtin kill 311", "exec kill 311",
+    "sudo kill 311", "setsid kill 311", "time kill 311", "ionice kill 311", "taskset -c 0 kill 311", "unbuffer kill 311",
+    "nice env timeout 5 kill 311", "xargs nice kill 311", "xargs env kill 311", "xargs sudo kill 311", "xargs timeout 5 kill 311",
+    "echo x | xargs kill", "echo 311 | xargs kill", "echo 311 | xargs kill -TERM",
+]
+DIRECT = ["kill -TERM 311", "kill 311", "kill -0 123", "kill -0 311", "kill -9 311 312", "X=1 kill 311", "if kill 311; then echo ok; fi",
+          "! kill -0 311", "while kill -0 311; do sleep 1; done", "true && kill 311", "kill 311 | cat", "(kill 311)", "{ kill 311; }",
+          "bash -c 'kill 311'", "echo $(kill 311)", "kill 311; kill 312", "kill -0 311 2>/dev/null", "echo hi\nkill 311"]
+
+
+class PassedThroughTests(ProcessTableCase):
+    def test_a_kill_under_xargs_find_parallel_or_a_wrapper_is_not_a_read(self):
+        self.use()
+        for command in PASSED_THROUGH:
+            with self.subTest(command=command):
+                got = guard.classify_bash(command)
+                self.assertGreaterEqual(base.SEVERITY.index(got), base.SEVERITY.index("change"), f"{got} is below the catalog class")
+
+    def test_the_reported_forms_are_a_change_or_worse_in_strict_and_ask(self):
+        self.use()
+        for command in ("echo -- -1 | xargs kill -TERM 311", "xargs kill 311", "find . -exec kill 311 \\;", "parallel kill ::: 311"):
+            with self.subTest(command=command):
+                got = guard.classify_bash(command)
+                self.assertIn(got, ("change", "destroy", "secret"))
+                self.assertIsNotNone(guard.decide("strict", got) if got != "unknown" else "deny")
+
+    def test_a_kill_that_is_its_own_program_word_stays_a_read(self):
+        self.use()
+        self.classes(DIRECT, "read")
+
+    def test_without_the_fast_path_the_catalog_class_applies(self):
+        self.use()
+        for command in ("xargs kill 311", "nohup kill 311", "env kill 311"):
+            with self.subTest(command=command):
+                self.assertGreaterEqual(base.SEVERITY.index(guard.classify_bash(command)), base.SEVERITY.index("change"))
+        for command in ("kill -l", "kill -L", "kill --list"):  # the list rule is a catalog rule, not the fast path
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), "read")
+
+    def test_the_helper_lists_the_words_a_segment_starts_from(self):
+        rows = [("X=1 kill 311", ["kill", "311"]), ("if kill 311", ["kill", "311"]), ("! kill -0 311", ["kill", "-0", "311"]),
+                ("nohup kill 311", ["nohup", "kill", "311"]), ("xargs kill 311", ["xargs", "kill", "311"]), ("", [])]
+        for command, expected in rows:
+            with self.subTest(command=command):
+                segments = guard.Lexer(command).run()[0]
+                self.assertEqual(guard.segment_command_words(segments[0]) if segments else [], expected)
 
 
 class KillListTests(unittest.TestCase):

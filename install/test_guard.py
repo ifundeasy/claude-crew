@@ -1359,6 +1359,12 @@ TAMPER_BASH_AMBIGUOUS = [
 
 
 class TamperProtectionTests(GuardTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(guard._ENV, {"CLAUDE_CONFIG_DIR": "/cfg", "HOME": "/home/u"}, clear=True)
+        patcher.start()  # the config folder these tables call /cfg: its claude-crew folder is the runtime folder
+        self.addCleanup(patcher.stop)
+
     def test_edit_tools_on_guard_files_are_locked(self):
         self.check_tools([(tool, {"file_path": path}, L) for tool in EDIT_TOOLS for path in GUARD_FILES])
 
@@ -1530,7 +1536,7 @@ class TamperProtectionTests(GuardTestCase):
             ("cd /x; echo x > /abs/update.py", U), ("cd ~/proj && echo x > ~/other/mode.json", U), ("python3 /x/update.py", U),
             # a claude-crew path, a config-folder reference, a resolved runtime path, or a bare name after a directory change
             ("echo x > ~/.claude/claude-crew/permissions.json", L), ("cd ~/.claude/claude-crew && echo x > update.py", L),
-            ('cp x "$CLAUDE_CONFIG_DIR/claude-crew/mode.json"', L), ("echo x > /home/u/claude-crew/update.py", L),
+            ('cp x "$CLAUDE_CONFIG_DIR/claude-crew/mode.json"', L), ("echo x > /home/u/claude-crew/update.py", U),  # a folder merely named claude-crew is not the runtime folder
             ("echo x > $HOME/.claude/claude-crew/sessions.py", L), ("tool -t~/.claude/claude-crew/update.py", L),
             ("cd /x; echo x > update.py", L), ("pushd /x; echo x > ./sub/mode.json", L), ("(cd /x && echo x > ../permissions.json)", L),
             ("cd /x; tool -tupdate.py", L), ("cd /x && sed -i s/a/b/ cleanup.py", L),
@@ -1546,7 +1552,7 @@ class TamperProtectionTests(GuardTestCase):
                          "mode.json", "update.json", "update.lock", "update.log"} <= guard.GENERIC_GUARDED)
         for text, cd, expected in (("x/update.py", False, False), ("x/update.py", True, True), ("/x/update.py", True, False),
                                    ("~/x/update.py", True, False), ("-tupdate.py", True, True), ("decide.json", False, True),
-                                   ("a/b/crew_guard.py", False, True), ("claude-crew/update.py", False, True),
+                                   ("a/b/crew_guard.py", False, True), ("claude-crew/update.py", False, False), (".claude/claude-crew/update.py", False, True),
                                    ("$claude_config_dir/mode.json", False, True), ("update.pyc", True, False), ("update.py.bak", True, False)):
             with self.subTest(text=text, cd=cd):
                 self.assertEqual(guard.names_guarded_file(text, cd), expected)
@@ -1572,6 +1578,23 @@ class TamperProtectionTests(GuardTestCase):
                                ("python3.12-config", False), ("pypy3x", False), ("", False)):
             with self.subTest(name=name):
                 self.assertEqual(guard.is_interpreter(name), expected)
+
+    def test_a_name_that_only_starts_with_claude_crew_is_not_the_runtime_folder(self):
+        stamp = "claude-crew-20261206-025753+0700"
+        self.check_bash([
+            # R-5 and R-6: the update backup folder keeps its class (du is read, rm -rf is destroy), in a project and in the config
+            (f"du -sh ~/.claude/backups/{stamp}", R), (f"ls ~/.claude/backups/{stamp}", R), (f"rm -rf ~/.claude/backups/{stamp}", D),
+            (f"rm -rf $HOME/.claude/backups/{stamp}", D), (f"rm -rf /cfg/backups/{stamp}", D), (f"rm -rf .claude/backups/{stamp}", D),
+            (f"rm -rf ~/.claude/{stamp}", D), ("rm -f ~/.claude/claude-crew.json", D), ("rm -rf ~/.claude/claude-crew-old", D),
+            ("rm -rf ~/.claude/claude-crew.bak", D), (f"mv ~/.claude/{stamp} /tmp/x", U), ("rm -rf ~/work/claude-crew/build", D),
+            ("cp x ~/work/claude-crew/README.md", U), ("sed -i s/a/b/ ~/Developer/claude-crew/install/guard/update.py", C),
+            # the runtime folder itself, by exact path parts, stays locked
+            ("rm -rf ~/.claude/claude-crew", L), ("rm -rf ~/.claude/claude-crew/", L), ("rm ~/.claude/claude-crew/update.py", L),
+            ("echo x > ~/.claude/claude-crew/mode.json", L), ("cp x ~/.claude/claude-crew/crew_guard.py", L),
+            ("rm -rf .claude/claude-crew", L), ("rm -rf /cfg/claude-crew", L), ("cp x /cfg/claude-crew/anything.txt", L),
+            ("rm -rf $CLAUDE_CONFIG_DIR/claude-crew", L), ("echo x > $HOME/.claude/claude-crew/x", L),
+            ("mv ~/.claude/claude-crew /tmp/x", L), ("cd ~/.claude/claude-crew && echo x > mode.json", L),
+        ])
 
     def test_targets_that_cannot_reach_the_guard_keep_their_classes(self):
         self.check_bash([

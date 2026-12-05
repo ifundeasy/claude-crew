@@ -182,9 +182,11 @@ RUNTIME_SCRIPTS = RUNTIME_TOOLS - {"ccrew"}
 SCRIPT_NAMES = RUNTIME_SCRIPTS | {"install.py"}
 PY_FLAGS = re.compile(r"^-[IuBEsSOqbdvRP]+$")  # interpreter flags without a value, allowed before the script
 CHANGES_DIR = re.compile(r"(^|[\s;&|(`{])(cd|pushd|popd)(\s|$|[;&|)])")
-GUARD_MARKS = ("/.claude/claude-crew", "claude-crew.local", "claude-crew/mode", "claude-crew/crew_guard",
-               "claude-crew/ccrew", "claude-crew/permissions", "claude-crew/update", "claude-crew/sessions",
-               "claude-crew/agent_watch", "claude-crew/cleanup", "claude-crew/progress", "claude-crew/decide")
+# The runtime folder is matched as exact path parts: `.claude/claude-crew` (project) or <config>/claude-crew, never a name
+# that only starts with claude-crew (`claude-crew-<stamp>` backups, `claude-crew.json`, a checkout called claude-crew).
+RUNTIME_FOLDER = re.compile(r"(?:^|/)\.claude/claude-crew(?:/|$)")
+CREW_COMPONENT = re.compile(r"(?:^|/)claude-crew(?:/|$)")
+DATA_WRITERS = {"cat", "tee", "printf", "echo"}  # what they write is data (a heredoc of prose); the target decides
 # `ccrew decide <verb>`: the decision mode and the standing approvals. Claude reads them, so only the user writes them.
 DECIDE_READ_VERBS = {"status", "hook", "ask-gate", "ask", "revoke"}  # `approve` adds a standing approval, `auto` loosens
 DECIDE_READ_OPTIONS = {"--json", "--help", "-h"}
@@ -1071,17 +1073,24 @@ def may_reach_guard(text: str) -> bool:
         return False
     if not head:
         return cwd_reaches_guard() or _CMD_CHANGES_DIR  # after cd or pushd the folder cannot be known
-    if has_expansion(head) or "claude-crew" in head or ".claude" in head:
+    if has_expansion(head) or any(part in (".claude", "claude-crew") for part in head.split("/")):
         return True
     return any(has_glob(part) and any(fnmatch.fnmatchcase(folder, part) for folder in (".claude", "claude-crew"))
                for part in head.split("/"))
 
 
 def names_guard_under_config(text: str) -> bool:
-    """True when a lower-cased write target names the config folder by variable or by ~ and also `claude-crew`,
-    `decide`, or a runtime file name: `$CLAUDE_CONFIG_DIR/claude-crew/decide.json`, `$HOME/.claude/crew_guard.py`."""
+    """True when a lower-cased write target names the config folder by variable or by ~ and also the claude-crew folder
+    (an exact `claude-crew` path part) or a runtime file name: `$CLAUDE_CONFIG_DIR/claude-crew/x`, `$HOME/.claude/crew_guard.py`.
+    `~/.claude/backups/claude-crew-<stamp>` is neither."""
     return any(spelling in text for spelling in CONFIG_SPELLINGS) and (
-        "claude-crew" in text or "decide" in text or text.rpartition("/")[2] in RUNTIME_FILES)
+        CREW_COMPONENT.search(text) is not None or text.rpartition("/")[2] in RUNTIME_FILES)
+
+
+def names_runtime_folder(text: str) -> bool:
+    """True when a lower-cased word has the project runtime folder (`.claude/claude-crew`) as exact path parts, or names
+    the local file claude-crew.local.json."""
+    return RUNTIME_FOLDER.search(text) is not None or "claude-crew.local" in text
 
 
 def resolves_into_guard(word: str) -> bool:
@@ -1115,7 +1124,7 @@ def names_guarded_file(text: str, changes_dir: bool = False) -> bool:
         return True
     if GENERIC_SUFFIX.search(text) is None:
         return False
-    return "claude-crew" in text or any(spelling in text for spelling in CONFIG_SPELLINGS) or (
+    return names_runtime_folder(text) or names_guard_under_config(text) or (
         changes_dir and not text.startswith(("/", "~")))
 
 
@@ -1164,7 +1173,7 @@ def tamper_class(seg: Segment) -> str:
     named = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in operands + seg.outputs]
     global _LOCK_BY_VARIABLE
     here = cwd_reaches_guard()
-    literal = (any(mark in t for t in texts for mark in GUARD_MARKS) or any(names_guard_under_config(t) for t in texts)
+    literal = (any(names_runtime_folder(t) for t in texts) or any(names_guard_under_config(t) for t in texts)
                or any(resolves_into_guard(w) for w in seg.words + seg.outputs)
                or any(names_guarded_file(t, _CMD_CHANGES_DIR or here) for t in named))
     # an unresolved target: with a guarded name in plain sight, or bare in the guard's own folder, always; otherwise only
@@ -1261,6 +1270,16 @@ def decide_request_class(key: str, args, via_xargs: bool):
     return "read" if all(a in DECIDE_READ_OPTIONS for a in rest) else "locked"
 
 
+def segment_command_words(seg: Segment):
+    """The words of a segment from its program word on: after leading assignments and keywords, as classify_words
+    strips them. A command that is not exactly this list was reached through a wrapper or an exec option.
+    O(len(seg.words))."""
+    words = drop_assignments(seg.words)
+    while words and words[0] in KEYWORDS:
+        words = words[1:]
+    return words
+
+
 def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xargs: bool = False) -> str:
     if depth > MAX_DEPTH:
         raise ParseError("too deep")
@@ -1336,7 +1355,8 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         inner = [classify_bash(c, depth + 1) for c in commands]
         return worst([floor, "change"] + inner)
 
-    return worst([floor, decide_named_class(classify_program(key, args, seg, depth), key, args, seg)])
+    direct = floor == "read" and not via_xargs and words == segment_command_words(seg)
+    return worst([floor, decide_named_class(classify_program(key, args, seg, depth, direct), key, args, seg)])
 
 
 def decide_named_class(cls: str, key: str, args, seg: Segment) -> str:
@@ -1571,7 +1591,9 @@ def reads_secret(key: str, args, seg: Segment) -> bool:
     return False
 
 
-def classify_program(key: str, args, seg: Segment, depth: int) -> str:
+def classify_program(key: str, args, seg: Segment, depth: int, direct: bool = False) -> str:
+    """`direct` is true only when the program is the program word of its own segment, with nothing before it that passes
+    arguments through (xargs, parallel, find -exec, sudo, env, nice, timeout, nohup, stdbuf, command...)."""
     classes = []
     if key in SHELLS:
         return classify_shell(args, seg, depth)
@@ -1629,7 +1651,7 @@ def classify_program(key: str, args, seg: Segment, depth: int) -> str:
             has_expansion(v) for v in option_values(args, ["-X", "--request", "--method"])):
         classes.append("change")  # a method the guard cannot read could be DELETE
 
-    if key == "kill" and kill_is_harmless(args, seg):
+    if key == "kill" and direct and kill_is_harmless(args, seg):  # xargs and friends append targets the guard never sees
         return worst(classes + ["read"])
 
     entry = lookup(key)
