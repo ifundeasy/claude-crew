@@ -1161,7 +1161,8 @@ def tamper_class(seg: Segment) -> str:
         prog = os.path.basename(token).lower()
     if prog in RUNTIME_TOOLS and not own_tool(token):
         prog = "untrusted-" + prog  # a same-named file elsewhere: arbitrary code, checked like any program
-    texts = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in seg.words + seg.outputs]
+    candidates = with_option_values(seg.words + seg.outputs)
+    texts = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in candidates]
     git_read = prog == "git" and bool(set(split_flags(words[1:], {"-C", "-c"})[1][:1]) & (GIT_READERS | {"status", "ls-files"})
                                       ) and not git_writes_output(words[1:])
     writes = bool(seg.outputs) or (prog not in READ_ONLY and not git_read and prog not in ECHOS)
@@ -1170,11 +1171,12 @@ def tamper_class(seg: Segment) -> str:
     operands = words[1:]  # not the program, and not the script an interpreter runs
     if at >= 0:
         operands = operands[:at] + operands[at + 1:]
-    named = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower() for w in operands + seg.outputs]
+    named = [posixpath.normpath(w.replace("\\", "/")).lower() if "/" in w else w.lower()
+             for w in with_option_values(operands + seg.outputs)]
     global _LOCK_BY_VARIABLE
     here = cwd_reaches_guard()
     literal = (any(names_runtime_folder(t) for t in texts) or any(names_guard_under_config(t) for t in texts)
-               or any(resolves_into_guard(w) for w in seg.words + seg.outputs)
+               or any(resolves_into_guard(w) for w in candidates)
                or any(names_guarded_file(t, _CMD_CHANGES_DIR or here) for t in named))
     # an unresolved target: with a guarded name in plain sight, or bare in the guard's own folder, always; otherwise only
     # when the command also names the config or runtime (`rm $f` and `kill $pid` keep their class, even in yolo)
@@ -1193,6 +1195,30 @@ def tamper_class(seg: Segment) -> str:
     if any(mark in t for t in texts for mark in SETTINGS_MARKS):
         return "change"
     return "read"
+
+
+def with_option_values(words) -> list:
+    """The words plus every path an option or assignment can carry, with no cap that could drop the real target:
+    each part between `=`, `,`, and `:` (`of=X`, `--out=a=X`, `x,X`, `host:X`), and in a short-option cluster the
+    text from its first `.`, `/`, or `~` plus the text after the option letter (`-tX`, `-vt.claude/...`). Later path
+    parts are still found, because the runtime-folder checks also anchor on `/`. O(L) extra text per word of length L."""
+    out = list(words)
+    for w in words:
+        if not isinstance(w, str):
+            continue
+        parts = re.split(r"[=,:]", w)
+        if len(parts) > 1:
+            out.extend(p for p in parts if p)
+            if "=" in w:
+                out.append(w.split("=", 1)[1])  # a path that itself holds `,` or `:`
+            seps = [i for i, c in enumerate(w) if c in "=,:"]
+            out.extend((w[seps[0] + 1:], w[seps[-1] + 1:]))  # the whole rest after the first and the last separator
+        if w.startswith("-") and not w.startswith("--") and len(w) > 2:
+            out.append(w[2:])
+            start = next((i for i in range(2, len(w)) if w[i] in "./~"), None)
+            if start is not None:
+                out.append(w[start:])
+    return out
 
 
 def drop_assignments(words):
