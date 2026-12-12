@@ -70,6 +70,7 @@ Measured at setup ({{MEASURED_AT}}): {{CPU_CORES}} CPU cores, {{RAM_GB}} GB RAM.
 - Run heavy jobs at low priority (`nice -n 10` on Linux and macOS) with capped parallelism (`-j`, `--workers`, `--maxWorkers`, `-n`), never above {{MAX_HEAVY_JOBS}}.
 - Before a heavy run, check the load. If the 1-minute load average exceeds the core count, or available RAM (`MemAvailable`, the `available` column of `free -m`, not `free`) is below 20% of total, wait or lower the parallelism instead of adding work.
 - End-to-end tests measure available CPU and RAM first, size their workers to fit, watch usage during the run, and report the peak CPU and RAM.
+- Browser runs use the GPU only when `ccrew gpu probe` proves a non-software renderer (`CLAUDE_CREW_GPU=auto|on|off`, default auto; CI and servers stay on software); the GPU never raises the worker count, and the report names the renderer and the peak GPU use.
 
 ## Engineering quality
 - Choose algorithms and data structures by complexity, and state the time and space complexity of non-trivial code. Nothing quadratic or worse on unbounded input; no N+1 queries; stream or paginate instead of loading unbounded data into memory.

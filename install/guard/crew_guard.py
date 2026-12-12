@@ -174,10 +174,10 @@ GIT_EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "-O", "--open-f
 DRY_RUN_VALUES = {"", "client", "server", "true", "all"}
 # The mode and the guard itself: the model must not change them (only the user, through ccrew).
 RUNTIME_FILES = {"crew_guard.py", "ccrew.py", "permissions.json", "mode.json", "update.py", "sessions.py",
-                 "agent_watch.py", "cleanup.py", "progress.py", "decide.py", "decide.json", "update.json", "update.lock",
-                 "update.log"}
+                 "agent_watch.py", "cleanup.py", "progress.py", "decide.py", "gpu.py", "gpu_probe.mjs", "decide.json",
+                 "update.json", "update.lock", "update.log", "crewoff.py", "crewoff.json"}
 RUNTIME_TOOLS = {"ccrew", "ccrew.py", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py",
-                 "decide.py"}
+                 "decide.py", "gpu.py", "crewoff.py"}
 RUNTIME_SCRIPTS = RUNTIME_TOOLS - {"ccrew"}
 SCRIPT_NAMES = RUNTIME_SCRIPTS | {"install.py"}
 PY_FLAGS = re.compile(r"^-[IuBEsSOqbdvRP]+$")  # interpreter flags without a value, allowed before the script
@@ -194,12 +194,25 @@ DECIDE_READ_OPTIONS = {"--json", "--help", "-h"}
 # The specific ways code or a command names the decide tool. The bare word `decide` never matches: it is ordinary prose.
 NAMES_DECIDE = re.compile(
     r"(?<![A-Za-z0-9_])decide\.(?:py|json|main|run_module)(?![A-Za-z0-9_])"             # decide.py, decide.json, decide.main
-    r"|(?<![A-Za-z0-9_])(?:import|from|use|require)\s+decide(?![A-Za-z0-9_])"            # import decide, from decide import
+    r"|(?<![A-Za-z0-9_])(?:import|from|use|require)\s+(?:decide|crewoff)(?![A-Za-z0-9_])"  # import decide, from crewoff import
     r"|[\"']decide[\"']"                                                              # 'decide' inside code: import_module("decide")
     r"|(?<![A-Za-z0-9_])decide(?![A-Za-z0-9_])\W+approve(?![A-Za-z0-9_])")              # decide approve
-UNIQUE_GUARDED = frozenset({"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json"})  # only claude-crew uses these
+UNIQUE_GUARDED = frozenset({"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json", "crewoff.py"})  # only claude-crew uses these
 GENERIC_GUARDED = frozenset(RUNTIME_FILES) - UNIQUE_GUARDED  # update.py, permissions.json, mode.json, ... also names in other projects
 GUARDED_NAMES = frozenset(RUNTIME_FILES | {"claude-crew.local.json"})
+SWITCH_STATE = "crewoff*.json"  # the crew switch's state: crewoff.json and one crewoff-<session id>.json per session (generic names)
+
+
+def is_guarded_name(name: str) -> bool:
+    """True when a lower-cased last path part is a guarded file name: one of GUARDED_NAMES or a crew-switch state file."""
+    return name in GUARDED_NAMES or fnmatch.fnmatchcase(name, SWITCH_STATE)
+
+
+def glob_may_name_switch_state(last: str) -> bool:
+    """True when a glob (the last path part) could match a crew-switch state file: its literal head, up to the first glob
+    character, is a prefix of `crewoff` or starts with it. Fails closed (`cre*.json`, `crewoff-a*`, `*`)."""
+    head = re.split(r"[*?\[]", last, maxsplit=1)[0]
+    return "crewoff".startswith(head) or head.startswith("crewoff")
 CONFIG_SPELLINGS = ("$claude_config_dir", "${claude_config_dir}", "$home/.claude", "${home}/.claude", "~/.claude")
 SETTINGS_MARKS = (".claude/settings", "managed-settings")
 READ_ONLY = {"cat", "less", "more", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "ag", "jq", "ls", "stat",
@@ -432,7 +445,7 @@ def match_rules(entry, args):
         # Fail closed: the literal head before the first wildcard decides. `--pr?`, `--pre?sh`, `--pr[=]sh`, and
         # `--pre*sh` can all expand to `--pre` or `--pre=...`, so a flag the head is a prefix of (or a head that
         # already spells `flag=`) counts as matched.
-        head = re.split(r"[*?\[]", token, 1)[0]
+        head = re.split(r"[*?\[]", token, maxsplit=1)[0]
         name = token.split("=", 1)[0] if "=" in token else token  # `*=sh` or `--pr*=sh` can spell `--pre=sh`
         for flag in glob_flags(entry):
             if not (fnmatch.fnmatchcase(flag, token) or fnmatch.fnmatchcase(flag, name)
@@ -1066,9 +1079,9 @@ def may_reach_guard(text: str) -> bool:
     if has_expansion(last):
         named = True
     elif has_glob(last):
-        named = any(fnmatch.fnmatchcase(name, last) for name in GUARDED_NAMES)
+        named = any(fnmatch.fnmatchcase(name, last) for name in GUARDED_NAMES) or glob_may_name_switch_state(last)
     else:
-        named = last in GUARDED_NAMES
+        named = is_guarded_name(last)
     if not named:
         return False
     if not head:
@@ -1084,7 +1097,8 @@ def names_guard_under_config(text: str) -> bool:
     (an exact `claude-crew` path part) or a runtime file name: `$CLAUDE_CONFIG_DIR/claude-crew/x`, `$HOME/.claude/crew_guard.py`.
     `~/.claude/backups/claude-crew-<stamp>` is neither."""
     return any(spelling in text for spelling in CONFIG_SPELLINGS) and (
-        CREW_COMPONENT.search(text) is not None or text.rpartition("/")[2] in RUNTIME_FILES)
+        CREW_COMPONENT.search(text) is not None or text.rpartition("/")[2] in RUNTIME_FILES
+        or fnmatch.fnmatchcase(text.rpartition("/")[2], SWITCH_STATE))
 
 
 def names_runtime_folder(text: str) -> bool:
@@ -1110,7 +1124,8 @@ def resolves_into_guard(word: str) -> bool:
 
 
 UNIQUE_SUFFIX = re.compile("(" + "|".join(re.escape(name) for name in sorted(UNIQUE_GUARDED)) + ")$")
-GENERIC_SUFFIX = re.compile("(" + "|".join(re.escape(name) for name in sorted(GENERIC_GUARDED)) + ")$")
+# crewoff-<session id>.json is generic like mode.json: a state file only inside the runtime folders (or after a `cd`)
+GENERIC_SUFFIX = re.compile("(" + "|".join([re.escape(name) for name in sorted(GENERIC_GUARDED)] + [r"crewoff-[^/]*\.json"]) + ")$")
 
 
 def names_guarded_file(text: str, changes_dir: bool = False) -> bool:
@@ -1140,7 +1155,7 @@ def refers_to_guard(texts) -> bool:
 def visible_guarded_last(text: str) -> bool:
     """True when the last path part of a lower-cased word is written out (no glob, no expansion) and is a guarded name."""
     last = text.rpartition("/")[2]
-    return last in GUARDED_NAMES and not (has_glob(last) or has_expansion(last))
+    return is_guarded_name(last) and not (has_glob(last) or has_expansion(last))
 
 
 def bare_unresolved(text: str) -> bool:
@@ -1296,6 +1311,38 @@ def decide_request_class(key: str, args, via_xargs: bool):
     return "read" if all(a in DECIDE_READ_OPTIONS for a in rest) else "locked"
 
 
+# crewoff.py verbs that change no state: `hook` writes nothing, `gate` only O_EXCL markers (one per tool call). `prompt` is
+# not here: it writes the session switch, so only Claude Code may run it, as a hook; run by hand with a made-up input it
+# could switch the crew on, and it is locked like `on`.
+CREWOFF_INFO_VERBS = {"status", "hook", "gate"}
+CREWOFF_INFO_FLAGS = {"--json", "--help", "-h"}
+CREWOFF_OFF_FLAGS = CREWOFF_INFO_FLAGS | {"--local", "--session"}
+CREWOFF_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def crewoff_request_class(key: str, args, via_xargs: bool):
+    """The crew switch (`ccrew off|on`, crewoff.py). Turning the crew off only reduces what Claude does, so `off --session ID`
+    and `off --local` are read. `on` (any scope) and any `--global` change what Claude may do or what every project sees:
+    locked, only the user's (`! ccrew on ...`; the session's own words "ccrew on" are the user's prompt, not a command), and
+    so is a direct `crewoff.py prompt` (see CREWOFF_INFO_VERBS). Only
+    literal flags and one literal session id are read; a glob, a variable, an xargs feed, or an unknown word is locked. None
+    when the call is not the crew switch."""
+    script = key == "crewoff.py"
+    if not script and not (key in ("ccrew", "ccrew.py") and args[:1] in (["off"], ["on"])):
+        return None
+    if via_xargs:
+        return "locked"
+    verb, rest = (args[0] if args else None), args[1:]
+    if script and (verb is None or verb in CREWOFF_INFO_VERBS or verb in CREWOFF_INFO_FLAGS):
+        info_args = rest if verb in CREWOFF_INFO_VERBS else args
+        return "read" if all(a in CREWOFF_INFO_FLAGS for a in info_args) else "locked"
+    if verb != "off" or any(has_expansion(a) or has_glob(a) for a in rest):
+        return "locked"
+    sessions = {rest[i + 1] for i, a in enumerate(rest[:-1]) if a == "--session"}
+    unknown = [a for a in rest if a not in CREWOFF_OFF_FLAGS and a not in sessions]
+    return "read" if not unknown and all(CREWOFF_SESSION_ID.match(v) for v in sessions) else "locked"
+
+
 def segment_command_words(seg: Segment):
     """The words of a segment from its program word on: after leading assignments and keywords, as classify_words
     strips them. A command that is not exactly this list was reached through a wrapper or an exec option.
@@ -1329,8 +1376,8 @@ def classify_words(words, seg: Segment, depth: int, floor: str = "read", via_xar
         at = -1  # `deno eval CODE`: the next word is code, not a script
     if at >= 0 and os.path.basename(args[at]).lower() in SCRIPT_NAMES:
         prog_token, key, args = args[at], os.path.basename(args[at]).lower(), args[at + 1:]
-    requests = [r for r in (mode_request_class(key, args, via_xargs), decide_request_class(key, args, via_xargs))
-                if r is not None]
+    requests = [r for r in (mode_request_class(key, args, via_xargs), decide_request_class(key, args, via_xargs),
+                            crewoff_request_class(key, args, via_xargs)) if r is not None]
     requested = worst(requests) if requests else None
     if requested is not None and (requested != "read" or own_tool(prog_token)):
         return worst([floor, requested])
@@ -1401,8 +1448,9 @@ def names_decide(key: str, args, heredocs) -> bool:
     words = [key] + list(args)
     if "decide" in words and "approve" in words[words.index("decide") + 1:]:
         return True
-    if any(w in ("-mdecide", "-Mdecide") or (w in ("-m", "-M") and nxt == "decide") for w, nxt in zip(words, words[1:] + [""])):
-        return True  # `python3 -m decide`, `perl -Mdecide`; as whole words, so `git commit -m "decide the plan"` is not it
+    if any(w in ("-mdecide", "-Mdecide", "-mcrewoff", "-Mcrewoff") or (w in ("-m", "-M") and nxt in ("decide", "crewoff"))
+           for w, nxt in zip(words, words[1:] + [""])):
+        return True  # `python3 -m decide`, `perl -Mdecide`, `python3 -m crewoff prompt`; as whole words, so `git commit -m "decide the plan"` is not it
     return NAMES_DECIDE.search(" ".join(words + list(heredocs))) is not None
 
 
@@ -2456,7 +2504,7 @@ def path_edit_class(path) -> str:
     grandparent = parts[-3] if len(parts) > 2 else ""
     if name == "claude-crew.local.json" or "/.claude/claude-crew/" in norm + "/":
         return "locked"
-    if parent == "claude-crew" and (name in RUNTIME_FILES or grandparent == ".claude"
+    if parent == "claude-crew" and (name in RUNTIME_FILES or fnmatch.fnmatchcase(name, SWITCH_STATE) or grandparent == ".claude"
                                     or os.path.exists(os.path.join(os.path.dirname(str(path)), "crew_guard.py"))):
         return "locked"
     if name == "managed-settings.json":
@@ -2627,7 +2675,8 @@ def reason_text(mode: str, source: str, cls: str, decision: str) -> str:
                 "file) and it is judged by what it is.")
     if cls == "locked":
         return ("crew-guard: only the user can add a standing approval, in every mode. Do not work around it or write the "
-                "decision files yourself; the user adds one by typing `! ccrew decide approve \"<text>\" --local|--global`.")
+                "decision files yourself; the user adds one by typing `! ccrew decide approve \"<text>\" --local|--global`. "
+                "The same holds for turning the crew on or off for every project: `! ccrew on|off --global`.")
     if decision == "deny":
         return (f"crew-guard: {mode} mode ({where}) blocks this {cls} operation. Do not work around it; "
                 f"only the user can change the mode, with `ccrew mode <strict|ask|yolo> --local|--global`. "

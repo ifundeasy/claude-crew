@@ -1186,7 +1186,7 @@ class Guard(Base):
         self.assertEqual(code, 0)
         hooks = self.settings()["hooks"]
         self.assertEqual(hooks["PreToolUse"][0], {"matcher": "Bash", "hooks": [mine]})
-        self.assertEqual(len(hooks["PreToolUse"]), 3)  # the empty Edit group is gone; the guard and the ask gate are added once
+        self.assertEqual(len(hooks["PreToolUse"]), 4)  # the empty Edit group is gone; the guard, the ask gate, and the crew gate are added once
         self.assertEqual(len(guard_entries(self.settings())), 1)
         self.assertEqual(hooks["PostToolUse"][0], {"matcher": "*", "hooks": [mine]})  # the user's hook first, then
         self.assertEqual([e["matcher"] for e in hooks["PostToolUse"]], ["*", "Agent|Task"])  # the agent watchdog
@@ -1694,7 +1694,7 @@ class AutoUpdate(Base):
         mine = {"type": "command", "command": "my-start.sh"}
         self.write(".claude/settings.json", json.dumps({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [mine]}]}}))
         self.run_cli("--mode", "combine", "--profile", "minimal", "--auto-update", "notify")
-        self.assertEqual(len(self.starts()), 3)  # the user's, the updater's, the decision mode's
+        self.assertEqual(len(self.starts()), 4)  # the user's, the updater's, the decision mode's, the crew switch's
         self.run_cli("--auto-update", "off")
         self.assertEqual([h for h in self.starts() if "update.py" in h["command"]], [])
         self.assertEqual(self.starts()[0], mine)
@@ -1800,9 +1800,9 @@ class DecideHook(Base):
         self.assertEqual(starts[0], mine)
         self.assertEqual(len([h for h in starts if "update.py" in h["command"]]), 1)
         self.assertEqual(len(self.decide_hooks()), 1)
-        self.assertEqual(len(starts), 3)
-        self.run_cli("--auto-update", "off")  # the updater leaves; the user's hook and this one stay
-        self.assertEqual([h["command"] for h in self.starts() if h != mine],
+        self.assertEqual(len(starts), 4)
+        self.run_cli("--auto-update", "off")  # the updater leaves; the user's hook, this one, and the crew switch's stay
+        self.assertEqual([h["command"] for h in self.starts() if h != mine and "crewoff.py" not in h["command"]],
                          [self.decide_hooks()[0]["command"]])
         self.assertEqual(self.starts()[0], mine)
 
@@ -1945,6 +1945,95 @@ class DecideHook(Base):
         self.run_cli("--permissions", "strict")
         after = json.loads(path.read_text())
         self.assertEqual((after["mode"], after["decide"]), ("strict", data["decide"]))
+
+
+class CrewSwitchHooks(Base):
+    """The crew switch's hooks: a SessionStart note, a UserPromptSubmit prompt-words hook, and a PreToolUse gate on
+    the crew's tools and the scheduling tools. Each is registered once per scope and survives a rerun, an update, and a stale command."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR", "CLAUDE_CREW_CACHE"):
+            os.environ.pop(name, None)  # nothing in this class may reach the developer's own config
+
+    def hooks(self, event: str, root=None) -> list:
+        """(matcher, command) of every crew-switch hook registered for `event`."""
+        settings = json.loads(((root or self.proj) / ".claude/settings.json").read_text())
+        return [(e.get("matcher"), h["command"], h) for e in settings.get("hooks", {}).get(event, [])
+                for h in e.get("hooks", []) if "crewoff.py" in h["command"]]
+
+    def test_registered_once_in_a_project_with_the_right_matchers_and_never_blocking(self):
+        code, _ = self.run_cli("--profile", "minimal")
+        self.assertEqual(code, 0)
+        base = 'python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/crewoff.py"'
+        self.assertEqual([(m, c) for m, c, _ in self.hooks("PreToolUse")], [("Agent|Task|Skill|CronCreate|ScheduleWakeup|Write|Edit|MultiEdit|Bash", f"{base} gate")])
+        self.assertEqual([(m, c) for m, c, _ in self.hooks("SessionStart")], [("*", f"{base} hook")])
+        self.assertEqual([(m, c) for m, c, _ in self.hooks("UserPromptSubmit")], [(None, f"{base} prompt")])
+        for event in ("PreToolUse", "SessionStart", "UserPromptSubmit"):
+            [(_, _, hook)] = self.hooks(event)
+            self.assertEqual((hook["timeout"], "onFailure" in hook), (10, False))  # a switch must never block a session
+        self.assertTrue((self.proj / ".claude/claude-crew/crewoff.py").is_file())
+        manifest = json.loads((self.proj / ".claude/.claude-crew.json").read_text())
+        self.assertIn(".claude/claude-crew/crewoff.py", manifest["files"])
+        self.assertNotIn(".claude/claude-crew/crewoff.json", manifest["files"])  # user state
+        code, out = self.run_cli()
+        self.assertEqual(set(out["counts"]), {"unchanged"})
+        self.assertEqual([len(self.hooks(e)) for e in ("PreToolUse", "SessionStart", "UserPromptSubmit")], [1, 1, 1])
+
+    def test_registered_once_with_an_absolute_interpreter_in_the_global_scope(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        script = self.home / ".claude/claude-crew/crewoff.py"
+        for event, verb in (("PreToolUse", "gate"), ("SessionStart", "hook"), ("UserPromptSubmit", "prompt")):
+            [(_, command, _)] = self.hooks(event, self.home)
+            self.assertEqual(command, f'"{install.hook_python()}" -I "{script}" {verb}')
+        self.run_cli(scope="global")
+        self.assertEqual([len(self.hooks(e, self.home)) for e in ("PreToolUse", "SessionStart", "UserPromptSubmit")], [1, 1, 1])
+
+    def test_a_global_and_a_project_install_each_register_theirs_once(self):
+        self.run_cli("--profile", "minimal", scope="global")
+        self.run_cli("--profile", "minimal")
+        for root in (self.home, self.proj):
+            self.assertEqual([len(self.hooks(e, root)) for e in ("PreToolUse", "SessionStart", "UserPromptSubmit")], [1, 1, 1])
+
+    def test_an_update_repairs_a_stale_command_without_duplicating_and_keeps_the_users_hooks(self):
+        mine = {"type": "command", "command": "my-hook.sh"}
+        stale = {"type": "command", "command": 'python3 "/old/place/crewoff.py" gate'}
+        self.write(".claude/settings.json", json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": "Skill", "hooks": [mine, stale]}],
+            "UserPromptSubmit": [{"hooks": [mine, dict(stale, command='python3 "/old/crewoff.py" prompt')]}]}}))
+        for _ in range(2):
+            self.run_cli("--mode", "combine", "--profile", "minimal")
+            self.assertEqual([c for _, c, _ in self.hooks("PreToolUse")],
+                             ['python3 -I "$CLAUDE_PROJECT_DIR/.claude/claude-crew/crewoff.py" gate'])
+            self.assertEqual(len(self.hooks("UserPromptSubmit")), 1)
+        settings = json.loads((self.proj / ".claude/settings.json").read_text())
+        for event in ("PreToolUse", "UserPromptSubmit"):
+            self.assertIn(mine, [h for e in settings["hooks"][event] for h in e["hooks"]])
+
+    def test_the_installed_copy_runs_isolated_and_enforces_the_switch(self):
+        code, _ = self.run_cli("--profile", "full", "--categories", "engineering")
+        self.assertEqual(code, 0)
+        script = self.proj / ".claude/claude-crew/crewoff.py"
+        config = self.tmp / "cfg"
+        env = clean_env(HOME=str(self.home), CLAUDE_PROJECT_DIR=str(self.proj), CLAUDE_CONFIG_DIR=str(config),
+                        CLAUDE_CREW_CACHE=str(self.tmp / "cache"))
+
+        def run(verb, event):
+            done = subprocess.run([sys.executable, "-I", str(script), verb], input=json.dumps(event), capture_output=True,
+                                  text=True, env=env, cwd=str(self.proj), timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            return json.loads(done.stdout)["hookSpecificOutput"] if done.stdout else None
+        call = {"session_id": "s1", "cwd": str(self.proj), "tool_name": "Agent", "tool_input": {"subagent_type": "backend-engineer"}}
+        self.assertIsNone(run("gate", dict(call, tool_use_id="t1")))
+        self.assertIsNotNone(run("prompt", {"session_id": "s1", "cwd": str(self.proj), "prompt": "ccrew off", "prompt_id": "p1",
+                                            "hook_event_name": "UserPromptSubmit"}))
+        denied = run("gate", dict(call, tool_use_id="t2"))
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIsNone(run("gate", dict(call, tool_use_id="t3", tool_input={"subagent_type": "general-purpose"})))
+        self.assertIn("claude-crew is OFF", run("hook", {"session_id": "s1", "cwd": str(self.proj), "source": "resume"})["additionalContext"])
 
 
 def catalog_copy(into: Path, renamed: bool) -> Path:

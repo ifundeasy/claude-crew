@@ -16,10 +16,15 @@
                                             language caches, unused Docker objects (dry run without --apply)
     ccrew progress [ID] [--dir DIR] [--json]  read-only roll-up of the project plan: milestones, programs, progress
                                             bars, estimates, what is in flight (git cross-check)
+    ccrew gpu probe|options|util            GPU for browser e2e runs, decided by a probe (CLAUDE_CREW_GPU=auto|on|off)
     ccrew decide [status] [--json]          the decision mode (ask or auto) and the standing approvals
     ccrew decide auto|ask --local|--global  set the decision mode; it never changes what the guard allows
     ccrew decide approve "TEXT" --local|--global   add a standing approval (only you: run it as `! ccrew decide approve ...`)
     ccrew decide revoke N|all --local|--global     remove standing approvals
+    ccrew off --local|--session ID          Claude uses none of claude-crew's agents and skills here (crew-guard stays on); a
+                                            session also switches with your words "ccrew off" / "ccrew on" as a prompt
+    ccrew on|off --global                   every project; `on` in any scope is yours: run it as `! ccrew on --local`
+    CLAUDE_CREW_OFF=1 claude                      one run with the crew off
     ccrew install-shim [--bin DIR]          put a `ccrew` command in ~/.local/bin
 
 The guard lets Claude tighten the mode but never loosen it: run a looser `ccrew mode` yourself, in a terminal or
@@ -254,14 +259,19 @@ def cmd_detect(args) -> int:
 
 
 def cmd_status(args) -> int:
+    import crewoff  # noqa: E402  (next to this file)
     project = project_root(Path(os.getcwd()).resolve())
+    env = session_env(project)
     info = describe(project)
-    hooks = guard_hooks(project, session_env(project))
+    hooks = guard_hooks(project, env)
+    crew = crewoff.resolve(env, str(project))
     if args.json:
         print(json.dumps(dict(info, hooks=[{"scope": s, "file": str(p)} for s, p, _ in hooks],
+                              crew=crewoff.status_dict(crew, env),
                               clis=sorted(k for k in detect() if k not in NOT_RESOURCE)), indent=2))
         return 0
     print_mode(info)
+    print("\n".join(crewoff.status_lines(crew)))
     print("Guard: " + (", ".join(f"{s} ({p})" for s, p, _ in hooks) if hooks else "NOT registered here, so nothing is enforced"))
     resource = sorted(k for k in detect() if k not in NOT_RESOURCE)
     print("CLIs found: " + (", ".join(resource) or "none of the catalog's resource CLIs"))
@@ -388,10 +398,22 @@ def cmd_progress(args) -> int:
     return progress.main(list(args.rest))
 
 
+def cmd_gpu(args) -> int:
+    """Pass-through to gpu.py."""
+    import gpu  # noqa: E402  (next to this file)
+    return gpu.main(list(args.rest))
+
+
 def cmd_decide(args) -> int:
     """Pass-through to decide.py. Only reached for an argument list main() did not intercept, which never runs it."""
     print("Usage: ccrew decide [status] [--json] | auto|ask --local|--global | approve \"TEXT\" --local|--global | "
           "revoke N|all --local|--global (the subcommand comes first)", file=sys.stderr)
+    return 2
+
+
+def cmd_crew_switch(args) -> int:
+    """Only reached for an argument list main() did not intercept (a leading option), which never runs it."""
+    print("Usage: ccrew off|on --local | --global | --session ID (the subcommand comes first)", file=sys.stderr)
     return 2
 
 
@@ -419,8 +441,14 @@ def parse_args(argv):
     pr = sub.add_parser("progress", help="read-only roll-up of the project plan (see `ccrew progress --help`)",
                         add_help=False)
     pr.add_argument("rest", nargs=argparse.REMAINDER)
+    gp = sub.add_parser("gpu", help="GPU for browser end-to-end runs, decided by a probe (see `ccrew gpu --help`)",
+                        add_help=False)
+    gp.add_argument("rest", nargs=argparse.REMAINDER)
     dc = sub.add_parser("decide", help="decision mode and standing approvals (see `ccrew decide --help`)", add_help=False)
     dc.add_argument("rest", nargs=argparse.REMAINDER)
+    for state in ("off", "on"):
+        sub.add_parser(state, help=f"turn the crew {state}: ccrew {state} --local|--global|--session ID", add_help=False
+                       ).add_argument("rest", nargs=argparse.REMAINDER)
     i = sub.add_parser("install-shim", help="write a `ccrew` command")
     i.add_argument("--bin", default="~/.local/bin")
     return p.parse_args(argv)
@@ -432,13 +460,18 @@ def main(argv=None) -> int:
         return cmd_cleanup(argparse.Namespace(rest=argv[1:]))
     if argv[:1] == ["progress"]:  # same: `ccrew progress --json` must reach progress.py
         return cmd_progress(argparse.Namespace(rest=argv[1:]))
+    if argv[:1] == ["gpu"]:  # same: `ccrew gpu options --json` must reach gpu.py
+        return cmd_gpu(argparse.Namespace(rest=argv[1:]))
     if argv[:1] == ["decide"]:  # the guard reads this first word: decide.py runs only when it is first
         import decide  # noqa: E402  (next to this file)
         return decide.main(argv[1:])
+    if argv[:1] in (["off"], ["on"]):  # the crew switch: the guard reads this first word too
+        import crewoff  # noqa: E402  (next to this file)
+        return crewoff.main(argv)
     args = parse_args(argv)
     handler = {"mode": cmd_mode, "status": cmd_status, "detect": cmd_detect, "doctor": cmd_doctor,
                "install-shim": cmd_install_shim, "update": cmd_update, "sessions": cmd_sessions,
-               "decide": cmd_decide}[args.command]
+               "gpu": cmd_gpu, "decide": cmd_decide, "off": cmd_crew_switch, "on": cmd_crew_switch}[args.command]
     return handler(args)
 
 

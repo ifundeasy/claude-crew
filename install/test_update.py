@@ -115,6 +115,9 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(dir=SCRATCH))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.cache = self.tmp / "cache"
+        switch = mock.patch.object(update, "crew_is_off", return_value=False)  # never read the developer's own crew switch
+        switch.start()
+        self.addCleanup(switch.stop)
 
     def make_install(self, remote_url, scope="project", version="0.2.2", policy="auto", last_check=None, last_result=None):
         """A runtime folder with manifest and update.json; returns the runtime path."""

@@ -1546,7 +1546,9 @@ class TamperProtectionTests(GuardTestCase):
         ])
 
     def test_unique_and_generic_names_are_split_as_decided(self):
-        self.assertEqual(guard.UNIQUE_GUARDED, {"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json"})
+        self.assertEqual(guard.UNIQUE_GUARDED, {"crew_guard.py", "agent_watch.py", "decide.json", "claude-crew.local.json",
+                                                "crewoff.py"})
+        self.assertIn("crewoff.json", guard.GENERIC_GUARDED)  # the switch's state is generic: only inside the runtime folders
         self.assertEqual(guard.UNIQUE_GUARDED | guard.GENERIC_GUARDED, set(guard.GUARDED_NAMES))
         self.assertTrue({"update.py", "permissions.json", "sessions.py", "cleanup.py", "progress.py", "ccrew.py", "decide.py",
                          "mode.json", "update.json", "update.lock", "update.log"} <= guard.GENERIC_GUARDED)
@@ -2398,8 +2400,8 @@ if __name__ == "__main__":
 RANK = {cls: i for i, cls in enumerate(SEVERITY)}
 
 
-class StandingApprovalTests(ModeFixture):
-    """`ccrew decide approve` is the user's alone: the hook denies it in every mode, yolo included."""
+class RunCallFixture(ModeFixture):
+    """A mode fixture whose tests call the hook's run() and read its decision."""
 
     def setUp(self):
         super().setUp()
@@ -2415,6 +2417,10 @@ class StandingApprovalTests(ModeFixture):
         out, code = guard.run(json.dumps(payload), self.env())
         self.assertEqual(code, 0)
         return json.loads(out)["hookSpecificOutput"] if out else None
+
+
+class StandingApprovalTests(RunCallFixture):
+    """`ccrew decide approve` is the user's alone: the hook denies it in every mode, yolo included."""
 
     def test_every_form_is_denied_in_every_mode_with_a_reason_that_names_the_user_command(self):
         calls = [("Bash", {"command": 'ccrew decide approve "push after green tests" --global'}),
@@ -2502,6 +2508,166 @@ class StandingApprovalTests(ModeFixture):
                 with self.subTest(mode=mode, command=command):
                     inner = self.run_call("Bash", {"command": command})
                     self.assertEqual(inner["permissionDecision"] if inner else None, expected)
+
+
+class CrewSwitchTests(RunCallFixture):
+    """`ccrew off|on` and crewoff.py: turning the crew off only reduces (read); `on` in any scope and any `--global` are the
+    user's alone (locked, denied in every mode); the switch's own files are guarded like decide.json."""
+
+    READ = ("ccrew off --local", "ccrew off --session abc-123_X", "ccrew off --local --session s1", "ccrew off --json",
+            "ccrew off --help", "ccrew off", "env ccrew off --local")
+    LOCKED = ("ccrew on", "ccrew on --local", "ccrew on --session abc", "ccrew on --global", "ccrew off --global",
+              "ccrew off --local --global", "ccrew off --glo", "ccrew off --gl*", "ccrew off --session $S", "ccrew off $X",
+              "ccrew off --session ../x", "ccrew off --session 'a b'", "ccrew off --session --local", "ccrew off *",
+              "ccrew off --session s1 extra", "echo on | xargs ccrew", "echo off --global | xargs ccrew off", "ccrew $V --global",
+              "env ccrew on --local", "ccrew off --session " + "a" * 129)
+
+    def test_the_classes(self):
+        for command in self.READ:
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), READ)
+        for command in self.LOCKED:
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+
+    def test_a_session_id_of_128_characters_is_read_and_129_is_locked(self):
+        self.assertEqual(guard.classify_bash("ccrew off --session " + "a" * 128), READ)
+        self.assertEqual(guard.classify_bash("ccrew off --session " + "a" * 129), LOCKED)
+
+    def test_a_loosening_wins_in_a_compound_command(self):
+        for command in ("ccrew off --local && ccrew on --global", "cat x; ccrew on --local; cat y", "(ccrew on --local)"):
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+
+    def test_the_script_forms_follow_the_same_rule(self):
+        folder = self.config / "claude-crew"
+        for command, expected in ((f"python3 {folder}/crewoff.py off --local", None), (f"python3 {folder}/crewoff.py status --json", None),
+                                  (f"python3 {folder}/crewoff.py hook", None), (f"python3 {folder}/crewoff.py on --local", "deny"),
+                                  (f"python3 {folder}/crewoff.py off --global", "deny"), (f"python3 {folder}/crewoff.py status --global", "deny")):
+            self.set_global({"mode": "strict"})
+            with self.subTest(command=command):
+                inner = self.run_call("Bash", {"command": command})
+                self.assertEqual(inner["permissionDecision"] if inner else None, expected)
+        self.run_call("Bash", {"command": "true"})  # run() loads the environment the classification below reads
+        self.assertNotEqual(guard.classify_bash("python3 /tmp/elsewhere/crewoff.py status"), READ)  # a same-named file elsewhere
+
+    def test_locked_is_denied_in_every_mode_and_reads_are_not_blocked(self):
+        for mode, read_expected in (("strict", None), ("ask", None), ("yolo", "allow")):
+            self.set_global({"mode": mode})
+            for permission_mode in (None, "bypassPermissions", "dontAsk"):
+                for command in ("ccrew on --global", "ccrew on --local", "ccrew off --global"):
+                    with self.subTest(mode=mode, permission_mode=permission_mode, command=command):
+                        inner = self.run_call("Bash", {"command": command}, permission_mode)
+                        self.assertEqual(inner["permissionDecision"], "deny")
+                        self.assertIn("! ccrew on|off --global", inner["permissionDecisionReason"])
+            for command in ("ccrew off --local", "ccrew off --session s1"):
+                with self.subTest(mode=mode, command=command):
+                    inner = self.run_call("Bash", {"command": command})
+                    self.assertEqual(inner["permissionDecision"] if inner else None, read_expected)
+
+    def test_the_switch_state_and_its_runtime_are_guarded_in_yolo_too(self):
+        self.set_global({"mode": "yolo"})
+        folder = self.config / "claude-crew"
+        (folder / "crew_guard.py").write_text("# the runtime folder is the one that holds the guard\n")
+        calls = [("Write", {"file_path": str(folder / "crewoff.json"), "content": "{}"}),
+                 ("Edit", {"file_path": str(folder / "crewoff-s1.json"), "old_string": "off", "new_string": "on"}),
+                 ("Write", {"file_path": str(folder / "crewoff.py"), "content": "x"}),
+                 ("Bash", {"command": f"echo '{{}}' > {folder}/crewoff.json"}),
+                 ("Bash", {"command": f"rm {folder}/crewoff-s1.json"}),
+                 ("Bash", {"command": "echo x > $D/crewoff.json"}), ("Bash", {"command": "cd /x; echo x > crewoff.py"}),
+                 ("Bash", {"command": "tool -tcrewoff.py"})]
+        for permission_mode in (None, "bypassPermissions", "dontAsk"):
+            for tool, tool_input in calls:
+                with self.subTest(permission_mode=permission_mode, tool=tool, call=str(tool_input)[:70]):
+                    self.assertEqual(self.run_call(tool, tool_input, permission_mode)["permissionDecision"], "deny")
+
+    PAYLOAD = '{"prompt":"ccrew on","hook_event_name":"UserPromptSubmit","session_id":"s1"}'
+
+    def test_running_the_prompt_hook_by_hand_is_locked_in_every_spelling_and_every_mode(self):
+        """Only Claude Code runs `crewoff.py prompt`; piped a made-up input it would switch the crew on."""
+        folder = self.config / "claude-crew"
+        commands = [f"echo '{self.PAYLOAD}' | python3 {folder}/crewoff.py prompt",
+                    f"printf '%s' '{self.PAYLOAD}' | python3 -I {folder}/crewoff.py prompt",
+                    f"python3 {folder}/crewoff.py prompt <<< '{self.PAYLOAD}'", f"python3 {folder}/crewoff.py prompt < in.json",
+                    f"python3 {folder}/crewoff.py prompt", f"python3 -I \"{folder}/crewoff.py\" prompt",
+                    f"env python3 {folder}/crewoff.py prompt", f"env -i python3 {folder}/crewoff.py prompt",
+                    f"sh -c \"echo x | python3 {folder}/crewoff.py prompt\"", f"bash -c 'python3 {folder}/crewoff.py prompt'",
+                    f"cd {folder} && echo '{self.PAYLOAD}' | python3 crewoff.py prompt", f"echo x | xargs python3 {folder}/crewoff.py prompt",
+                    "python3 ./crewoff.py prompt", "python3 /tmp/elsewhere/crewoff.py prompt", "crewoff.py prompt",
+                    f"python3 {folder}/crewoff.py prompt --json", f"sudo python3 {folder}/crewoff.py prompt",
+                    "python3 -m crewoff prompt", "python3 -mcrewoff prompt", "perl -Mcrewoff -e 1",
+                    "python3 -c 'import crewoff; crewoff.main([\"prompt\"])'", "python3 -c 'from crewoff import main'"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+        for mode in MODES:
+            self.set_global({"mode": mode})
+            for command in commands[:3]:
+                with self.subTest(mode=mode, command=command):
+                    self.assertEqual(self.run_call("Bash", {"command": command}, "bypassPermissions")["permissionDecision"], "deny")
+        self.assertNotEqual(guard.classify_bash("ccrew prompt"), READ)  # no such ccrew command: it only prints usage
+
+    def test_the_hooks_that_write_no_state_stay_read(self):
+        folder = self.config / "claude-crew"
+        folder.mkdir(parents=True)
+        (folder / "crew_guard.py").write_text("# the trusted runtime folder holds the guard\n")
+        self.run_call("Bash", {"command": "true"})  # run() loads the environment that decides which folder is trusted
+        for verb in ("hook", "gate", "status", "status --json"):
+            with self.subTest(verb=verb):
+                self.assertEqual(guard.classify_bash(f"python3 {folder}/crewoff.py {verb} < ev.json"), READ)
+
+    def test_a_session_state_file_is_a_guarded_name_inside_the_runtime_folders_or_after_a_cd(self):
+        """crewoff*.json: the switch store and one crewoff-<session id>.json per session. A generic name, like mode.json:
+        guarded in the runtime folders (global and project) and as a bare name after a cd, not everywhere."""
+        folder = self.config / "claude-crew"
+        folder.mkdir(parents=True)
+        (folder / "crew_guard.py").write_text("# the trusted runtime folder holds the guard\n")
+        self.run_call("Bash", {"command": "true"})  # run() loads the environment that decides which folder is trusted
+        locked = (f"cd {folder} && echo '{{}}' > crewoff-abc.json", "cd ~/.claude/claude-crew && echo x > crewoff-abc.json",
+                  "cd /x; tee crewoff-abc.json", "cd /x && cp a crewoff-abc.json", "cd /x; rm crewoff-abc.json",
+                  "cd /x; rm crewoff-*.json", "cd /x; echo x > crewoff.json",
+                  f"echo x > {folder}/crewoff-abc.json", "cp x ~/.claude/claude-crew/crewoff-abc.json", f"rm {folder}/crewoff-abc.json",
+                  "mv x .claude/claude-crew/crewoff-abc.json", "cp x .claude/claude-crew/crewoff.json",
+                  f"rm {folder}/crewoff-*.json", f"echo x > {folder}/crewoff-a*.json",
+                  "echo x > ~/.claude/claude-crew/crew*.json", "echo x > ~/.claude/claude-crew/*",
+                  "rm ~/.claude/claude-crew/crewoff-?bc.json", "rm ~/.claude/claude-crew/crewoff-[a]bc.json",
+                  f"echo x > {folder}/crewoff-$s.json", f"cd {folder}; echo x > crewoff-$s.json", "echo x > $D/crewoff-abc.json",
+                  "echo x > ${CLAUDE_CONFIG_DIR}/claude-crew/crewoff-$s.json", 'tee "$HOME/.claude/claude-crew/crewoff-$s.json"')
+        for command in locked:
+            with self.subTest(command=command):
+                self.assertEqual(guard.classify_bash(command), LOCKED)
+
+    def test_a_file_that_only_has_the_name_outside_the_runtime_folders_keeps_its_normal_class(self):
+        """Review C-6: the name rule must not turn every crewoff-notes.json elsewhere into a locked write."""
+        for command in ("cp /tmp/x /tmp/crewoff-notes.json", "cp /tmp/x crewoff-abc.json", "echo x > crewoff-abc.json",
+                        "echo x > ./crewoff-abc.json", "tool -tcrewoff-abc.json", "mv a /home/u/project/crewoff.json",
+                        "tee /tmp/crewoff-1.json", "rm /tmp/crewoff-*.json"):
+            with self.subTest(command=command):
+                self.assertNotEqual(guard.classify_bash(command), LOCKED)
+
+    def test_a_session_state_file_is_locked_for_edit_and_write_and_in_every_mode(self):
+        folder = self.config / "claude-crew"
+        calls = [(tool, {"file_path": str(path), "content": "{}", "old_string": "off", "new_string": "on"})
+                 for tool in ("Write", "Edit") for path in (folder / "crewoff-abc.json", folder / "crewoff.json",
+                                                              self.project / ".claude" / "claude-crew" / "crewoff-abc.json")]
+        for mode in MODES:
+            self.set_global({"mode": mode})
+            for tool, tool_input in calls:
+                with self.subTest(mode=mode, tool=tool, path=tool_input["file_path"][-40:]):
+                    self.assertEqual(self.run_call(tool, tool_input, "bypassPermissions")["permissionDecision"], "deny")
+
+    def test_names_that_only_look_like_a_session_state_file_are_not_locked(self):
+        for command in ("echo x > crewoffice.txt", "echo x > crewoff-abc.txt", "echo x > acrewoff.md", "cat ~/.claude/claude-crew/crewoff-abc.json",
+                        "ls crewoff-*.json", "grep on ~/.claude/claude-crew/crewoff.json"):
+            with self.subTest(command=command):
+                self.assertNotEqual(guard.classify_bash(command), LOCKED)
+
+    def test_the_project_file_key_is_a_guarded_write(self):
+        self.set_global({"mode": "yolo"})
+        for tool, tool_input in (("Write", {"file_path": str(self.local_path()), "content": '{"crew": "on"}'}),
+                                 ("Bash", {"command": "echo '{\"crew\": \"on\"}' > .claude/claude-crew.local.json"})):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.run_call(tool, tool_input)["permissionDecision"], "deny")
 
 
 class AppsecRegressionTests(unittest.TestCase):

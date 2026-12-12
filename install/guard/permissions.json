@@ -5160,6 +5160,68 @@
      "progress"
     ],
     [
+     "unknown",
+     "gpu"
+    ],
+    [
+     "read",
+     "gpu util"
+    ],
+    [
+     "read",
+     "gpu",
+     [
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "unknown",
+     "gpu probe"
+    ],
+    [
+     "unknown",
+     "gpu options"
+    ],
+    [
+     "read",
+     "gpu probe",
+     [
+      "--dry-run",
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "read",
+     "gpu options",
+     [
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "change",
+     "gpu",
+     [
+      "--playwright"
+     ]
+    ],
+    [
+     "change",
+     "gpu probe",
+     [
+      "--playwright"
+     ]
+    ],
+    [
+     "change",
+     "gpu options",
+     [
+      "--playwright"
+     ]
+    ],
+    [
      "read",
      "decide"
     ],
@@ -5560,6 +5622,77 @@
     [
      "read",
      ""
+    ]
+   ]
+  },
+  "gpu.py": {
+   "programs": [
+    "gpu.py"
+   ],
+   "unknown_verb": "unknown",
+   "verb_at_start": true,
+   "rules": [
+    [
+     "unknown",
+     ""
+    ],
+    [
+     "read",
+     "util"
+    ],
+    [
+     "read",
+     "",
+     [
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "unknown",
+     "probe"
+    ],
+    [
+     "unknown",
+     "options"
+    ],
+    [
+     "read",
+     "probe",
+     [
+      "--dry-run",
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "read",
+     "options",
+     [
+      "--help",
+      "-h"
+     ]
+    ],
+    [
+     "change",
+     "",
+     [
+      "--playwright"
+     ]
+    ],
+    [
+     "change",
+     "probe",
+     [
+      "--playwright"
+     ]
+    ],
+    [
+     "change",
+     "options",
+     [
+      "--playwright"
+     ]
     ]
    ]
   },

@@ -441,10 +441,11 @@ def spawn_background(runtime: Path, check_only: bool) -> None:
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, **detach)
 
 
-def run_hook(runtime: Path, now=None, spawn=spawn_background):
+def run_hook(runtime: Path, now=None, spawn=spawn_background, quiet: bool = False):
     """SessionStart logic: the JSON line reporting the previous run (or None), and the next run started when due.
 
     Does only local file I/O and one process spawn, so it returns in milliseconds. policy off or no update.json: nothing.
+    `quiet` (the crew switch is off) keeps the report back, unmarked, for the next session; the check still runs.
     """
     now = now or now_local()
     state = load_state(runtime)
@@ -452,7 +453,7 @@ def run_hook(runtime: Path, now=None, spawn=spawn_background):
         return None
     line, dirty = None, False
     result = state.get("last_result")
-    if isinstance(result, dict) and not result.get("reported"):
+    if isinstance(result, dict) and not result.get("reported") and not quiet:
         message = hook_message(result)
         if message:
             line = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}})
@@ -535,12 +536,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def crew_is_off() -> bool:
+    """True while the crew switch (crewoff.py) is off: the hook's input is the SessionStart JSON. Any error means on."""
+    try:
+        sys.path.insert(0, str(default_runtime()))
+        import crewoff  # noqa: E402  (next to this file)
+        return crewoff.is_off_from_stdin(dict(os.environ), os.getcwd())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--hook" in argv:  # a SessionStart hook must never fail the session
         try:
             runtime = Path(argv[argv.index("--runtime") + 1]) if "--runtime" in argv[:-1] else default_runtime()
-            line = run_hook(runtime)
+            line = run_hook(runtime, quiet=crew_is_off())
             if line:
                 sys.stdout.write(line + "\n")
         except Exception:  # noqa: BLE001

@@ -1445,12 +1445,23 @@ def cmd_reap(ns: argparse.Namespace) -> int:
     return EXIT_SUSPECT if survived else EXIT_OK
 
 
+def crew_is_off(event: Dict[str, Any]) -> bool:
+    """True while the crew switch (crewoff.py, next to this file) is off: the reminder belongs to the crew's orchestration
+    and stays quiet then. Any error means on."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import crewoff  # noqa: E402
+        return crewoff.is_off_for(json.dumps(event), dict(os.environ), os.getcwd())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def cmd_hook(_: argparse.Namespace) -> int:
     """PostToolUse on Agent: remind the orchestrator to start the watchdog. Never fails the tool call."""
     try:
         event = json.loads(sys.stdin.read() or "{}")
         sid = str(event.get("session_id", ""))
-        if event.get("tool_name") not in AGENT_TOOLS or not ID_RE.fullmatch(sid) or watcher_alive(sid):
+        if event.get("tool_name") not in AGENT_TOOLS or not ID_RE.fullmatch(sid) or watcher_alive(sid) or crew_is_off(event):
             return EXIT_OK
         if not running(agent_states(config_dir(), sid, STALL_MIN)):
             return EXIT_OK  # a foreground agent has already finished

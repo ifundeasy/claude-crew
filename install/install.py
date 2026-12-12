@@ -58,10 +58,15 @@ PERSONAL_NOTES = ("\n## Personal notes\n<!-- Add your own notes here; the instal
 MAX_AGENTS_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
 GUARD_DIR = "claude-crew"                   # runtime folder in the config dir: the guard hook, ccrew, the CLI catalog
 GUARD_FILES = ("crew_guard.py", "ccrew.py", "permissions.json", "update.py", "sessions.py", "agent_watch.py",
-               "cleanup.py", "progress.py", "decide.py")
+               "cleanup.py", "progress.py", "decide.py", "gpu.py", "gpu_probe.mjs", "crewoff.py")
 UPDATE_MARK = "update.py"                   # identifies the updater's SessionStart hook in settings
 DECIDE_MARK = "decide.py"                   # identifies the decision mode's SessionStart hook in settings
 DECIDE_HOOK_TIMEOUT_S = 10
+CREWOFF_MARK = "crewoff.py"                 # identifies the crew switch's SessionStart, UserPromptSubmit, and PreToolUse hooks
+# The tools crewoff.py gate looks at: claude-crew's own agents and skills (Agent, Task, Skill), and the ways to schedule the
+# words "ccrew on" as a prompt (CronCreate, ScheduleWakeup, a /loop skill call, a write to loop.md or scheduled_tasks.json).
+CREWOFF_MATCHER = "Agent|Task|Skill|CronCreate|ScheduleWakeup|Write|Edit|MultiEdit|Bash"
+CREWOFF_HOOK_TIMEOUT_S = 10
 ASK_GATE_MATCHER = "AskUserQuestion"        # the tool decide.py ask-gate nudges in auto mode
 WATCH_MARK = "agent_watch.py"               # identifies the agent watchdog's PostToolUse and SubagentStop hooks in settings
 WATCH_MATCHER = "Agent|Task"                # the subagent tool (Task is its former name)
@@ -86,7 +91,7 @@ LEGACY_PERMISSIONS = {"deny": ("Read(./.env)", "Read(./.env.*)"), "ask": ("Bash(
 # Catalog groups for local tools (files, text, processes, HTTP clients, claude-crew itself): not listed as resource CLIs.
 NOT_RESOURCE_CLIS = {"core-read", "rm", "dd", "find", "sed", "chmod", "kill", "sudo", "perl", "crontab", "systemctl",
                      "service", "sort", "uniq", "tree", "yq", "shell-builtins", "curl", "wget", "httpie",
-                     "ccrew", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py", "decide.py"}
+                     "ccrew", "update.py", "sessions.py", "agent_watch.py", "cleanup.py", "progress.py", "decide.py", "gpu.py"}
 AGENT_TEAMS_ENV = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"
 AGENT_TEAMS_OFF = "Agent teams (experimental) off."
 CAP_FLAGS = {"max_agents": "--max-agents", "max_heavy_jobs": "--max-heavy-jobs"}
@@ -712,6 +717,13 @@ class Layout:
             return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{DECIDE_MARK}" {verb}'
         return f'"{hook_python()}" -I "{self.runtime / DECIDE_MARK}" {verb}'
 
+    def crewoff_command(self, verb: str) -> str:
+        """A crew-switch hook: `hook` (SessionStart), `prompt` (UserPromptSubmit), or `gate` (PreToolUse on Agent|Task|Skill|CronCreate|ScheduleWakeup|Write|Edit|MultiEdit|Bash);
+        none ever blocks a session."""
+        if self.scope == "project":
+            return f'python3 -I "$CLAUDE_PROJECT_DIR/.claude/{GUARD_DIR}/{CREWOFF_MARK}" {verb}'
+        return f'"{hook_python()}" -I "{self.runtime / CREWOFF_MARK}" {verb}'
+
     def watch_command(self) -> str:
         """The PostToolUse hook that reminds the orchestrator to watch its background agents; never blocks."""
         if self.scope == "project":
@@ -1154,7 +1166,7 @@ class Planner:
         self.add(tgt, dump_json(self.finish_settings(tgt, template)).encode("utf-8"))
 
     def finish_settings(self, tgt: Target, merged: dict) -> dict:
-        """Register the guard, updater, decision-mode, and agent-watch hooks exactly once, keeping every other hook; after a claude-crew
+        """Register the guard, updater, decision-mode, crew-switch, and agent-watch hooks exactly once, keeping every other hook; after a claude-crew
         install, drop the v0.2 rules."""
         out = dict(merged)
         perms = get_as(out, "permissions", dict)
@@ -1177,19 +1189,27 @@ class Planner:
             else:
                 del out["permissions"]
         hooks = dict(get_as(out, "hooks", dict, {}))
-        entries = without_mark(without_mark(get_as(hooks, "PreToolUse", list, []), GUARD_MARK), DECIDE_MARK)
+        entries = without_mark(without_mark(without_mark(get_as(hooks, "PreToolUse", list, []), GUARD_MARK), DECIDE_MARK),
+                               CREWOFF_MARK)
         entries.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.guard_command(),
                                                    "timeout": GUARD_TIMEOUT_S, "onFailure": "block"}]})
         entries.append({"matcher": ASK_GATE_MATCHER, "hooks": [{"type": "command", "command": self.lay.decide_command("ask-gate"),
                                                                 "timeout": DECIDE_HOOK_TIMEOUT_S}]})
+        entries.append({"matcher": CREWOFF_MATCHER, "hooks": [{"type": "command", "command": self.lay.crewoff_command("gate"),
+                                                               "timeout": CREWOFF_HOOK_TIMEOUT_S}]})
         hooks["PreToolUse"] = entries
-        starts = without_mark(without_mark(get_as(hooks, "SessionStart", list, []), UPDATE_MARK), DECIDE_MARK)
+        starts = without_mark(without_mark(without_mark(get_as(hooks, "SessionStart", list, []), UPDATE_MARK), DECIDE_MARK),
+                              CREWOFF_MARK)
         if self.update_policy != "off":
             starts.append({"matcher": "startup|resume", "hooks": [{"type": "command", "command": self.lay.update_command(),
                                                                    "timeout": UPDATE_HOOK_TIMEOUT_S}]})
         starts.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.decide_command("hook"),
                                                   "timeout": DECIDE_HOOK_TIMEOUT_S}]})
+        starts.append({"matcher": "*", "hooks": [{"type": "command", "command": self.lay.crewoff_command("hook"),
+                                                  "timeout": CREWOFF_HOOK_TIMEOUT_S}]})
         hooks["SessionStart"] = starts
+        hooks["UserPromptSubmit"] = without_mark(get_as(hooks, "UserPromptSubmit", list, []), CREWOFF_MARK) + [
+            {"hooks": [{"type": "command", "command": self.lay.crewoff_command("prompt"), "timeout": CREWOFF_HOOK_TIMEOUT_S}]}]
         posts = without_mark(get_as(hooks, "PostToolUse", list, []), WATCH_MARK)
         posts.append({"matcher": WATCH_MATCHER, "hooks": [{"type": "command", "command": self.lay.watch_command(),
                                                            "timeout": WATCH_HOOK_TIMEOUT_S}]})
